@@ -277,7 +277,15 @@ module AMap =
           | Some v -> HashMap.add k v s
           | None -> s)
 
-      for i, k in mapping setOps do
+      // A directory watcher can be invalidated without changing the filtered
+      // set of files. Don't start another batch for an unchanged input.
+      let batch =
+        if not old.IsEmpty && setOps.IsEmpty && removeOps.IsEmpty then
+          HashMap.empty
+        else
+          mapping setOps
+
+      for i, k in batch do
         cache <- HashMap.add i k cache
         let v = k.GetValue t
         targets <- MultiSetMap.add k i targets

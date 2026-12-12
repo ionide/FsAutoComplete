@@ -1136,6 +1136,7 @@ type AdaptiveState
     logger.debug (Log.setMessageI $"Enter loading projects")
 
     projects
+    |> AMap.mapA (fun (path: string<LocalPath>) timestamp -> ProjectInputs.watch (UMX.untag path) timestamp)
     |> AMap.mapWithAdditionalDependencies (fun projects ->
 
       logger.debug (Log.setMessageI $"Enter loading projects mapWithAdditionalDependencies")

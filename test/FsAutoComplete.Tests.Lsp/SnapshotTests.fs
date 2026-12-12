@@ -170,6 +170,70 @@ let snapshotTests loaders toolsPath =
                 "Load Projects should only get called once after doing nothing that should trigger a reload"
             }
 
+            testCaseAsync "Compile glob membership changes reload the project"
+            <| async {
+              let (loader: IWorkspaceLoader) = workspaceLoaderFactory toolsPath
+              use dDir = Helpers.DisposableDirectory.From Projects.Simple.simpleProjectDir
+              let project = Projects.Simple.projects dDir.DirectoryInfo |> List.head
+              let dir = dDir.DirectoryInfo.CreateSubdirectory "CodeFixes"
+              let added = dir.FullName </> "Added.fs"
+
+              File.WriteAllText(
+                project.FullName,
+                File
+                  .ReadAllText(project.FullName)
+                  .Replace(
+                    """<Compile Include="Program.fs" />""",
+                    """<Compile Include="CodeFixes/*.fsi" />
+    <Compile Include="CodeFixes\*.fs" />
+    <Compile Include="Program.fs" />"""
+                  )
+              )
+
+              do! Dotnet.restore project
+              let mutable loads = 0
+
+              let projects =
+                ASet.single project.FullName
+                |> ASet.mapAtoAMap AdaptiveFile.GetLastWriteTimeUtc
+                |> AMap.mapA ProjectInputs.watch
+                |> AMap.mapWithAdditionalDependencies (fun changed ->
+                  loads <- loads + 1
+
+                  loader.LoadProjects(changed.ToKeyList())
+                  |> Seq.map (fun p -> p.ProjectFileName, (p.SourceFiles, List.empty<aval<DateTime>>))
+                  |> HashMap.ofSeq)
+
+              let hasAddedFile () =
+                projects
+                |> AMap.force
+                |> HashMap.toSeq
+                |> Seq.exists (fun (_, files) ->
+                  files |> List.exists (fun file -> normalizeUntag file = normalizeUntag added))
+
+              let change action =
+                async {
+                  let pending = awaitOutOfDate projects
+                  action ()
+                  do! pending |> Async.AwaitTask
+                }
+
+              Expect.isFalse (hasAddedFile ()) "The empty glob is watched"
+              do! change (fun () -> File.WriteAllText(added, "module Added"))
+              Expect.isTrue (hasAddedFile ()) "Adding a source updates the file list"
+              let afterAdd = loads
+
+              do!
+                change (fun () ->
+                  File.AppendAllText(added, "\nlet x = 1")
+                  File.WriteAllText(dir.FullName </> "notes.txt", "ignored"))
+
+              Expect.equal loads afterAdd "Content edits and unrelated files do not reload the project"
+              do! change (fun () -> File.Delete added)
+              Expect.isFalse (hasAddedFile ()) "Removing the last match updates the file list"
+              Expect.isGreaterThan loads afterAdd "The project was reloaded"
+            }
+
             testCaseAsync "Adding nuget package should cause project load"
             <| async {
               let (loader: IWorkspaceLoader) = workspaceLoaderFactory toolsPath

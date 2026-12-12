@@ -2,6 +2,12 @@ namespace FsAutoComplete.ProjectWorkspace
 
 open System
 
+module ProjectInputs =
+  open FSharp.Data.Adaptive
+
+  /// Track changes to a project file and the membership of its Compile globs.
+  val watch: path: string -> timestamp: DateTime -> aval<DateTime * HashSet<string>>
+
 module Snapshots =
   open System
   open FsAutoComplete

@@ -4,6 +4,74 @@ open System
 open FsAutoComplete.Telemetry
 open FsAutoComplete.Utils.Tracing
 
+module ProjectInputs =
+  open System.IO
+  open System.Xml.Linq
+  open FSharp.Data.Adaptive
+
+  // SourceFiles contains expanded paths, so it cannot tell us where to watch
+  // when a Compile glob has no matches. Only handle literal directories and
+  // filename patterns here. Do not guess at MSBuild expressions or recurse.
+  let private compileGlobs (path: string) =
+    try
+      let root = Path.GetDirectoryName path
+      use stream = File.OpenRead path
+      let project = XDocument.Load stream
+      let ns = project.Root.Name.Namespace
+      let wildcards = [| '*'; '?' |]
+
+      project.Root.Elements(ns + "ItemGroup")
+      |> Seq.collect (fun group -> group.Elements(ns + "Compile"))
+      |> Seq.choose (fun item -> item.Attribute(XName.Get "Include") |> Option.ofObj)
+      |> Seq.collect (fun attr ->
+        attr.Value.Split(';', StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries))
+      |> Seq.choose (fun spec ->
+        let spec = spec.Replace('\\', '/')
+        let pattern = Path.GetFileName spec
+        let directory = Path.GetDirectoryName spec
+
+        if
+          pattern.IndexOfAny wildcards >= 0
+          && directory.IndexOfAny wildcards < 0
+          && not (spec.Contains("$(") || spec.Contains("@(") || spec.Contains("%("))
+        then
+          Some(Path.GetFullPath(Path.Combine(root, directory)), pattern)
+        else
+          None)
+      |> Seq.groupBy fst
+      |> Seq.map (fun (directory, patterns) -> directory, patterns |> Seq.map snd |> Set.ofSeq)
+      |> Seq.toList
+    with
+    | :? IOException
+    | :? UnauthorizedAccessException
+    | :? System.Xml.XmlException
+    | :? ArgumentException -> [] // Leave reporting invalid projects to the workspace loader.
+
+  let private watchDirectory (directory, patterns: Set<string>) =
+    let matches (file: FileInfo) =
+      patterns
+      |> Set.exists (fun pattern -> Enumeration.FileSystemName.MatchesSimpleExpression(pattern, file.Name))
+
+    let files () =
+      AdaptiveDirectory.GetFiles directory
+      |> ASet.filter matches
+      |> ASet.map (fun file -> file.FullName)
+
+    if Directory.Exists directory then
+      files ()
+    elif Directory.Exists(Path.GetDirectoryName directory) then
+      AdaptiveDirectory.Exists directory
+      |> ASet.bind (fun exists -> if exists then files () else ASet.empty)
+    else
+      ASet.empty
+
+  let watch (path: string) (timestamp: DateTime) =
+    compileGlobs path
+    |> ASet.ofList
+    |> ASet.collect watchDirectory
+    |> ASet.toAVal
+    |> AVal.map (fun names -> timestamp, names)
+
 module Snapshots =
   open System
   open FsAutoComplete
