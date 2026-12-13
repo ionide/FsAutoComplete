@@ -18,7 +18,10 @@ let private discoverThenRun (dll: string) (select: TestCase -> bool) =
     let! discovered = VSTestWrapper.discoverTestsAsync vstestPath ignore [ dll ]
     let selected = discovered |> List.filter select
     Expect.hasLength selected 1 "Expected the selection to match exactly one discovered case"
-    let! results = VSTestWrapper.runTestCasesAsync vstestPath ignore nullAttachDebugger selected false
+
+    let! results =
+      VSTestWrapper.runTestCasesAsync vstestPath ignore nullAttachDebugger selected false
+
     return selected.Head, results
   }
 
@@ -31,9 +34,12 @@ let private expectOnlyResultFor (selected: TestCase) (outcome: TestOutcome) (res
 let testCaseRunTests =
   testList
     "VSTestWrapper Test Case Run"
-    [ testCaseAsync "it should return an empty list without starting vstest when given no test cases"
+    [
+      testCaseAsync "it should return an empty list without starting vstest when given no test cases"
       <| async {
-        let! actual = VSTestWrapper.runTestCasesAsync "does-not-exist.dll" ignore nullAttachDebugger [] false
+        let! actual =
+          VSTestWrapper.runTestCasesAsync "does-not-exist.dll" ignore nullAttachDebugger [] false
+
         Expect.isEmpty actual ""
       }
 
@@ -87,11 +93,13 @@ let testCaseRunTests =
           reportedProcessIds <- processId :: reportedProcessIds
           true
 
-        let! results = VSTestWrapper.runTestCasesAsync vstestPath ignore attachSpy selected true
+        let! results =
+          VSTestWrapper.runTestCasesAsync vstestPath ignore attachSpy selected true
 
         Expect.hasLength reportedProcessIds 1 "Expected the run to report the test host's processId once"
         expectOnlyResultFor selected.Head TestOutcome.Failed results
-      } ]
+      }
+    ]
 
 [<Tests>]
 let tests =
