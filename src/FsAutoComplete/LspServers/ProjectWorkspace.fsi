@@ -8,6 +8,12 @@ module ProjectInputs =
   /// Track changes to a project file and the membership of its Compile globs.
   val watch: path: string -> timestamp: DateTime -> aval<DateTime * HashSet<string>>
 
+  /// Attach implicitly loaded F# projects to the workspace roots that reference them.
+  val watchReferences:
+    roots: string list ->
+    loaded: Ionide.ProjInfo.Types.ProjectOptions list ->
+      (Ionide.ProjInfo.Types.ProjectOptions -> IAdaptiveValue list)
+
 module Snapshots =
   open System
   open FsAutoComplete

@@ -7,6 +7,8 @@ open FsAutoComplete.Utils.Tracing
 module ProjectInputs =
   open System.IO
   open System.Xml.Linq
+  open Ionide.ProjInfo.Types
+  open FsAutoComplete.Utils
   open FSharp.Data.Adaptive
 
   // SourceFiles contains expanded paths, so it cannot tell us where to watch
@@ -20,7 +22,8 @@ module ProjectInputs =
       let ns = project.Root.Name.Namespace
       let wildcards = [| '*'; '?' |]
 
-      project.Root.Elements(ns + "ItemGroup")
+      project.Root.Descendants(ns + "ItemGroup")
+      |> Seq.filter (fun group -> group.Ancestors(ns + "Target") |> Seq.isEmpty)
       |> Seq.collect (fun group -> group.Elements(ns + "Compile"))
       |> Seq.choose (fun item -> item.Attribute(XName.Get "Include") |> Option.ofObj)
       |> Seq.collect (fun attr ->
@@ -47,23 +50,40 @@ module ProjectInputs =
     | :? System.Xml.XmlException
     | :? ArgumentException -> [] // Leave reporting invalid projects to the workspace loader.
 
+  // Watch the entry in its parent too. A watcher inside a directory does
+  // not report its own rename. Start at the nearest existing ancestor.
+  let rec private directories (dir: DirectoryInfo) =
+    match dir.Parent with
+    | null -> if dir.Exists then ASet.single dir else ASet.empty
+    | parent ->
+      let parents =
+        if parent.Exists then
+          ASet.single parent
+        else
+          directories parent
+
+      let comparison =
+        if OperatingSystem.IsWindows() then
+          StringComparison.OrdinalIgnoreCase
+        else
+          StringComparison.Ordinal
+
+      parents
+      |> ASet.collect (fun parent ->
+        AdaptiveDirectory.GetFileSystemEntries parent.FullName
+        |> ASet.choose (function
+          | :? DirectoryInfo as child when child.Name.Equals(dir.Name, comparison) -> Some child
+          | _ -> None))
+
   let private watchDirectory (directory, patterns: Set<string>) =
     let matches (file: FileInfo) =
       patterns
       |> Set.exists (fun pattern -> Enumeration.FileSystemName.MatchesSimpleExpression(pattern, file.Name))
 
-    let files () =
-      AdaptiveDirectory.GetFiles directory
-      |> ASet.filter matches
-      |> ASet.map (fun file -> file.FullName)
-
-    if Directory.Exists directory then
-      files ()
-    elif Directory.Exists(Path.GetDirectoryName directory) then
-      AdaptiveDirectory.Exists directory
-      |> ASet.bind (fun exists -> if exists then files () else ASet.empty)
-    else
-      ASet.empty
+    directories (DirectoryInfo directory)
+    |> ASet.collect (fun dir -> AdaptiveDirectory.GetFiles dir.FullName)
+    |> ASet.filter matches
+    |> ASet.map (fun file -> file.FullName)
 
   let watch (path: string) (timestamp: DateTime) =
     compileGlobs path
@@ -71,6 +91,50 @@ module ProjectInputs =
     |> ASet.collect watchDirectory
     |> ASet.toAVal
     |> AVal.map (fun names -> timestamp, names)
+
+  // Only the workspace roots are inputs of the adaptive map. Attach each
+  // implicit project's inputs to the root that loaded it, using the graph
+  // already evaluated by MSBuild rather than parsing ProjectReference items.
+  let watchReferences (roots: string list) (loaded: ProjectOptions list) =
+    let roots = roots |> Seq.map normalizePath |> HashSet.ofSeq
+
+    let references =
+      loaded
+      |> Seq.choose (fun p ->
+        let path = normalizePath p.ProjectFileName
+
+        if
+          roots.Contains path
+          || not (p.ProjectFileName.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase))
+        then
+          None
+        else
+          let inputs =
+            AdaptiveFile.GetLastWriteTimeUtc p.ProjectFileName
+            |> AVal.bind (watch p.ProjectFileName)
+
+          Some(path, (p, inputs :> IAdaptiveValue)))
+      |> HashMap.ofSeq
+
+    fun (root: ProjectOptions) ->
+      let visited = Collections.Generic.HashSet<_>()
+
+      let rec visit (p: ProjectOptions) =
+        [
+          for reference in p.ReferencedProjects do
+            let path = normalizePath reference.ProjectFileName
+
+            match HashMap.tryFind path references with
+            | Some(project, inputs) when visited.Add path ->
+              yield inputs
+              yield! visit project
+            | _ -> ()
+        ]
+
+      if references.IsEmpty || not (roots.Contains(normalizePath root.ProjectFileName)) then
+        []
+      else
+        visit root
 
 module Snapshots =
   open System

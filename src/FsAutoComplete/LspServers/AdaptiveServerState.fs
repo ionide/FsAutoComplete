@@ -1153,9 +1153,9 @@ type AdaptiveState
       progressReport.Begin ($"Loading {projects.Count} Projects") (CancellationToken.None)
       |> ignore<Task<unit>>
 
-      let projectOptions =
-        loader.LoadProjects(projects |> Seq.map (fst >> UMX.untag) |> Seq.toList, [], binlogConfig)
-        |> Seq.toList
+      let roots = projects |> Seq.map (fst >> UMX.untag) |> Seq.toList
+      let projectOptions = loader.LoadProjects(roots, [], binlogConfig) |> Seq.toList
+      let referenceInputs = ProjectInputs.watchReferences roots projectOptions
 
       for p in projectOptions do
         logger.info (
@@ -1169,10 +1169,6 @@ type AdaptiveState
         )
 
 
-
-      let not = ProjectResponse.WorkspaceLoad true |> NotificationEvent.Workspace
-
-      triggerNotification not CancellationToken.None
 
       // Collect other files that should trigger a reload of a project
       let additionalDependencies (p: Types.ProjectOptions) =
@@ -1205,8 +1201,22 @@ type AdaptiveState
       HashMap.ofList
         [
           for p in projectOptions do
-            Utils.normalizePath p.ProjectFileName, (p, additionalDependencies p)
+            let dependencies =
+              [
+                yield! referenceInputs p
+                for dep in additionalDependencies p do
+                  yield dep :> IAdaptiveValue
+              ]
+
+            Utils.normalizePath p.ProjectFileName, (p, dependencies)
         ])
+    |> AMap.toAVal
+    |> AVal.map (fun loaded ->
+      // A client can add files as soon as it receives this notification.
+      // Force the map, including referenced projects' watchers, first.
+      let notification = ProjectResponse.WorkspaceLoad true |> NotificationEvent.Workspace
+      triggerNotification notification CancellationToken.None
+      loaded)
 
   let openFilesTokens =
     ConcurrentDictionary<string<LocalPath>, CancellationTokenSource>()
@@ -1318,7 +1328,7 @@ type AdaptiveState
 
         // need to bind to a single value to keep the threadpool from being exhausted as LoadingProjects can be a long running operation
         // and when other adaptive values await on this, the scheduler won't block those other tasks
-        let! projects = loadProjects loader binlogConfig projects |> AMap.toAVal
+        let! projects = loadProjects loader binlogConfig projects
 
         and! checker = checker
         checker.ClearCaches()
