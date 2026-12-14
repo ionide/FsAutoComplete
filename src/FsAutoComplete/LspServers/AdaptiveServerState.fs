@@ -1153,9 +1153,9 @@ type AdaptiveState
       progressReport.Begin ($"Loading {projects.Count} Projects") (CancellationToken.None)
       |> ignore<Task<unit>>
 
-      let roots = projects |> Seq.map (fst >> UMX.untag) |> Seq.toList
-      let projectOptions = loader.LoadProjects(roots, [], binlogConfig) |> Seq.toList
-      let referenceInputs = ProjectInputs.watchReferences roots projectOptions
+      let projectOptions =
+        loader.LoadProjects(projects |> Seq.map (fst >> UMX.untag) |> Seq.toList, [], binlogConfig)
+        |> Seq.toList
 
       for p in projectOptions do
         logger.info (
@@ -1169,6 +1169,9 @@ type AdaptiveState
         )
 
 
+
+      let referenceInputs =
+        ProjectInputs.watchReferences (Utils.normalizePath >> projects.ContainsKey) projectOptions
 
       // Collect other files that should trigger a reload of a project
       let additionalDependencies (p: Types.ProjectOptions) =

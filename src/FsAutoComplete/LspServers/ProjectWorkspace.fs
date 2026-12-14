@@ -95,16 +95,14 @@ module ProjectInputs =
   // Only the workspace roots are inputs of the adaptive map. Attach each
   // implicit project's inputs to the root that loaded it, using the graph
   // already evaluated by MSBuild rather than parsing ProjectReference items.
-  let watchReferences (roots: string list) (loaded: ProjectOptions list) =
-    let roots = roots |> Seq.map normalizePath |> HashSet.ofSeq
-
+  let watchReferences (isRoot: string -> bool) (loaded: ProjectOptions list) =
     let references =
       loaded
       |> Seq.choose (fun p ->
         let path = normalizePath p.ProjectFileName
 
         if
-          roots.Contains path
+          isRoot p.ProjectFileName
           || not (p.ProjectFileName.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase))
         then
           None
@@ -131,7 +129,7 @@ module ProjectInputs =
             | _ -> ()
         ]
 
-      if references.IsEmpty || not (roots.Contains(normalizePath root.ProjectFileName)) then
+      if references.IsEmpty || not (isRoot root.ProjectFileName) then
         []
       else
         visit root

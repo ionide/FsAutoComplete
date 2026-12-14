@@ -277,7 +277,7 @@ let snapshotTests loaders toolsPath =
                   loads <- loads + 1
                   let roots = changed.ToKeyList()
                   let loaded = loader.LoadProjects roots |> Seq.toList
-                  let inputs = ProjectInputs.watchReferences roots loaded
+                  let inputs = ProjectInputs.watchReferences changed.ContainsKey loaded
 
                   loaded
                   |> Seq.map (fun p -> p.ProjectFileName, (p.SourceFiles, inputs p))

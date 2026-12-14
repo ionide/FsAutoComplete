@@ -10,7 +10,7 @@ module ProjectInputs =
 
   /// Attach implicitly loaded F# projects to the workspace roots that reference them.
   val watchReferences:
-    roots: string list ->
+    isRoot: (string -> bool) ->
     loaded: Ionide.ProjInfo.Types.ProjectOptions list ->
       (Ionide.ProjInfo.Types.ProjectOptions -> IAdaptiveValue list)
 
