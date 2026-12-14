@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.88.0] - 2026-12-14
+
+### Added
+
+- [Test Explorer support for Microsoft.Testing.Platform](https://github.com/ionide/FsAutoComplete/pull/1552) - Test projects that run on Microsoft.Testing.Platform can be discovered, run and debugged from the test explorer, next to VSTest projects. The support is experimental and off by default: turn it on with the `FSharp.enableTestingPlatform` setting. A test's `DisplayName` is now its name below its parent for every framework and runner, so xUnit and Expecto tests no longer show their full names. (thanks @shayanhabibi and @farlee2121!)
+
 ## [0.87.0] - 2026-11-16
 
 ### Changed
