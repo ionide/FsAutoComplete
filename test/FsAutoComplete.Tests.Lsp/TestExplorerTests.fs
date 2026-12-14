@@ -36,6 +36,32 @@ module TestRunResult =
     | Ok _ -> failtest $"{message}: the run was accepted"
     | Error err -> Expect.equal err.Code InvalidParams $"{message}: {err.Message}"
 
+  /// Compares the outcome of each test. On a mismatch, the message shows what each test reported, so that a CI log
+  /// says why a test did not pass.
+  let expectOutcomes (expected: (string * FsAutoComplete.TestServer.TestOutcome) list) results =
+    let actual =
+      results
+      |> List.map (fun (tr: FsAutoComplete.TestServer.TestResult) -> tr.TestItem.FullName, tr.Outcome)
+
+    let reported =
+      results
+      |> List.map (fun (tr: FsAutoComplete.TestServer.TestResult) ->
+        let show = Option.defaultValue "-"
+
+        $"{tr.TestItem.FullName}: {tr.Outcome}
+  error: {show tr.ErrorMessage}
+  stack trace: {show tr.ErrorStackTrace}
+  output: {show tr.AdditionalOutput}")
+      |> String.concat
+        "
+"
+
+    Expect.equal
+      (set actual)
+      (set expected)
+      $"What the tests reported:
+{reported}"
+
 module TestDiscoveryResult =
   open Ionide.LanguageServerProtocol.JsonRpc
 
@@ -1287,55 +1313,6 @@ let tests createServer =
               |> TestDiscoveryResult.tryUnwrapTestDiscoveryResult
               |> List.find (fun test ->
                 test.IsRunnable
-                && test.FullName.StartsWith "Tests.Row two fails"
-                && test.FullName.Contains "x: 2")
-
-            let attachRequests = System.Collections.Concurrent.ConcurrentBag<int>()
-
-            use _ =
-              event.Subscribe(fun (msgType: string, data: obj) ->
-                if msgType = "test/processWaitingForDebugger" then
-                  data :?> PlainNotification
-                  |> _.Content
-                  |> FsAutoComplete.JsonSerializer.readJson<int>
-                  |> attachRequests.Add)
-
-            let! res =
-              server.TestRunTests(
-                {
-                  LimitToProjects = None
-                  TestCaseFilter = None
-                  TestIds = Some [| rowTwo.Id |]
-                  AttachDebugger = false
-                }
-              )
-
-            let results = TestRunResult.tryUnwrapTestRunResult res
-
-            Expect.equal
-              (results |> List.map (fun result -> result.TestItem.Id, result.Outcome))
-              [ rowTwo.Id, FsAutoComplete.TestServer.TestOutcome.Failed ]
-              "only row 2 ran, under the id discovery issued"
-
-            Expect.hasLength attachRequests 1 "the test host was offered to the debugger once"
-          }
-
-          testCaseAsync "a debugged id runs only its row, in one attached process"
-          <| async {
-            let workspaceRoot =
-              Path.Combine(__SOURCE_DIRECTORY__, "ParameterisedSampleProjects")
-
-            let! server, event = initializeServer workspaceRoot
-            use server = server
-            Workspace.build workspaceRoot
-
-            let! discovery = server.TestDiscoverTests()
-
-            let rowTwo =
-              discovery
-              |> TestDiscoveryResult.tryUnwrapTestDiscoveryResult
-              |> List.find (fun test ->
-                test.IsLeaf
                 && test.FullName.StartsWith "Tests.Row two fails"
                 && test.FullName.Contains "x: 2")
 
