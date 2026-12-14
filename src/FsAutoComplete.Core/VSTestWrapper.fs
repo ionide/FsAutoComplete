@@ -151,18 +151,22 @@ module VSTestWrapper =
     async {
       let consoleParams = ConsoleParameters()
       let vstest = new VsTestConsoleWrapper(vstestPath, consoleParams)
-      let runHandler = TestRunHandler(onTestRunProgress)
-      let runSettings = RunSettings.defaultRunSettings
 
-      use! _cancel = Async.OnCancel(fun () -> vstest.CancelTestRun())
+      try
+        let runHandler = TestRunHandler(onTestRunProgress)
+        let runSettings = RunSettings.defaultRunSettings
 
-      if shouldDebug then
-        let hostLauncher = TestHostLauncher(shouldDebug, onAttachDebugger)
-        runWithHost vstest runSettings runHandler hostLauncher
-      else
-        run vstest runSettings runHandler
+        use! _cancel = Async.OnCancel(fun () -> vstest.CancelTestRun())
 
-      return runHandler.TestResults |> List.ofSeq
+        if shouldDebug then
+          let hostLauncher = TestHostLauncher(shouldDebug, onAttachDebugger)
+          runWithHost vstest runSettings runHandler hostLauncher
+        else
+          run vstest runSettings runHandler
+
+        return runHandler.TestResults |> List.ofSeq
+      finally
+        endSession vstest
     }
 
   /// onAttachDebugger assumes that the debugger is attached when the method returns. The test project will continue execution as soon as attachDebugger returns

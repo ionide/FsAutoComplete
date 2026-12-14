@@ -512,7 +512,7 @@ type AdaptiveState
       Some TestAdapter.getExpectoTests
     elif references "nunit.framework.dll" then
       Some TestAdapter.getNUnitTest
-    elif references "xunit.assert.dll" then
+    elif references "xunit.assert.dll" || references "xunit.v3.assert.dll" then
       Some TestAdapter.getXUnitTest
     else
       None
@@ -525,17 +525,9 @@ type AdaptiveState
 
 
       let res =
-        if proj.OtherOptions |> Seq.exists (fun o -> o.Contains "Expecto.dll") then
-          TestAdapter.getExpectoTests parseResults.ParseTree
-        elif proj.OtherOptions |> Seq.exists (fun o -> o.Contains "nunit.framework.dll") then
-          TestAdapter.getNUnitTest parseResults.ParseTree
-        elif
-          proj.OtherOptions
-          |> Seq.exists (fun o -> o.Contains "xunit.assert.dll" || o.Contains "xunit.v3.assert.dll")
-        then
-          TestAdapter.getXUnitTest parseResults.ParseTree
-        else
-          []
+        match tryGetTestDetector proj with
+        | Some getTests -> getTests parseResults.ParseTree
+        | None -> []
 
       logger.info (Log.setMessageI $"Test Detection of {parseResults.FileName:file} - {res:res}")
 
