@@ -1221,6 +1221,12 @@ type AdaptiveState
   let openFilesTokens =
     ConcurrentDictionary<string<LocalPath>, CancellationTokenSource>()
 
+  /// The nodes the last discovery of each Microsoft.Testing.Platform application found, as parents
+  /// by their uid, by the path of the application. A run does not report the parents of its tests
+  /// again, so their full names are built from these.
+  let discoveredMtpParents =
+    ConcurrentDictionary<string, Map<string, TestServer.TestItem.ParentNodeInfo>>()
+
   let tryGetOpenFileToken filePath =
     match openFilesTokens.TryGetValue(filePath) with
     | (true, v) -> Some v
@@ -3094,6 +3100,22 @@ type AdaptiveState
         let! mtpNodes =
           TestServer.MtpWrapper.discoverTestsAsync onMtpDiscoveryProgress (mtpProjects |> List.map _.TargetPath)
 
+        // An application whose discovery failed reports no nodes. It keeps the parents found
+        // before, so its next run is still named as before.
+        for project in mtpProjects do
+          match
+            mtpNodes
+            |> List.filter (fun (application, _) -> application = project.TargetPath)
+            |> List.map snd
+          with
+          | [] -> ()
+          | nodes ->
+            discoveredMtpParents[project.TargetPath] <-
+              TestServer.TestItem.ParentNodeInfo.createLookupByMtpId
+                project.ProjectFileName
+                project.TargetFramework
+                nodes
+
         let testDTOs: TestServer.TestItem list =
           (testCases |> tryTestCasesToDTOs) @ (mtpNodes |> mtpNodesToDTOs)
 
@@ -3269,30 +3291,16 @@ type AdaptiveState
       let mtpProjectsByBinaryPath =
         mtpRuns |> Seq.map (fun (p, _) -> p.TargetPath, p) |> Map.ofSeq
 
-      let isRunning (node: FsAutoComplete.TestingPlatform.Client.TestNodeUpdate) =
-        node.ExecutionState = Some FsAutoComplete.TestingPlatform.Client.ExecutionState.InProgress
-
       /// A test is reported as it starts and again with its outcome. The first report is the test
       /// becoming active, the second its result.
       let mtpNodesToDTOs (nodes: TestServer.MtpWrapper.RunNode list) =
         let mapPerProject (project: Types.ProjectOptions, mtpUpdates: TestingPlatform.Client.TestNodeUpdate list) =
-          let parentInfoLookup =
-            TestServer.TestItem.ParentNodeInfo.createLookupByMtpId
-              project.ProjectFileName
-              project.TargetFramework
-              mtpUpdates
+          let discovered =
+            match discoveredMtpParents.TryGetValue project.TargetPath with
+            | true, parents -> parents
+            | false, _ -> Map.empty
 
-          let toTestItem =
-            TestServer.TestItem.ofMtpNodeWithParent
-              parentInfoLookup.TryFind
-              project.ProjectFileName
-              project.TargetFramework
-
-          let toTestResult =
-            TestServer.TestResult.ofMtpNode parentInfoLookup.TryFind project.ProjectFileName project.TargetFramework
-
-          let active, finished = mtpUpdates |> List.partition isRunning
-          (active |> List.map toTestItem, finished |> List.map toTestResult)
+          TestServer.MtpRunBatch.map discovered project.ProjectFileName project.TargetFramework mtpUpdates
 
         let updatesByProject =
           nodes
@@ -3414,7 +3422,7 @@ type AdaptiveState
       let unresolvedMtpIds =
         let reported =
           mtpNodes
-          |> List.filter (snd >> isRunning >> not)
+          |> List.filter (snd >> TestServer.MtpRunBatch.isRunning >> not)
           |> List.map (fun (application, node) -> application, node.Uid)
           |> set
 

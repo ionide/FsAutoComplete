@@ -219,6 +219,60 @@ type TestRunError =
   | InvalidRequest of string
   | RunFailed of string
 
+/// Test names as FSAC shapes them: a full name is the path of the names of a test and the groups
+/// above it, joined by `.` or `+`, and a display name is the part below the test's parent.
+module TestName =
+  open System.Text.RegularExpressions
+
+  type private Segment =
+    {
+      Text: string
+      SeparatorBefore: string
+    }
+
+  let private segmentRegex = Regex(@"([+\.]?)([^+\.]+)", RegexOptions.Compiled)
+
+  let private splitSegments (fullName: string) =
+    [
+      for m in segmentRegex.Matches(fullName) ->
+        {
+          Text = m.Groups[2].Value
+          SeparatorBefore = m.Groups[1].Value
+        }
+    ]
+
+  /// The last segment of a name split at every separator.
+  let lastSegment (fullName: string) =
+    splitSegments fullName
+    |> List.tryLast
+    |> Option.map _.Text
+    |> Option.defaultValue fullName
+
+  /// The name and each of its ancestors, outermost first.
+  let private namesDownTo (fullName: string) =
+    splitSegments fullName
+    |> List.scan (fun path segment -> $"{path}{segment.SeparatorBefore}{segment.Text}") ""
+    |> List.filter (fun name -> name <> "")
+
+  /// The ancestor names of a fully-qualified test name, outermost first.
+  let ancestorNames (fullName: string) = namesDownTo fullName |> List.filter (fun name -> name <> fullName)
+
+  /// A display name cut below the longest of the given ancestor names it starts with. xUnit and
+  /// Expecto repeat the names of the enclosing types or test lists in their display names, where
+  /// NUnit and MSTest do not; a display name that starts with none is the test's own label.
+  /// A display name an author chose is cut too when it starts with an ancestor name followed by
+  /// a separator.
+  let labelBelow (ancestors: string list) (displayName: string) =
+    let isPrefix (ancestor: string) =
+      ancestor <> ""
+      && displayName.Length > ancestor.Length + 1
+      && displayName.StartsWith(ancestor, StringComparison.Ordinal)
+      && (displayName[ancestor.Length] = '.' || displayName[ancestor.Length] = '+')
+
+    match ancestors |> List.filter isPrefix |> List.sortByDescending _.Length with
+    | longest :: _ -> displayName.Substring(longest.Length + 1)
+    | [] -> displayName
+
 module TestItem =
   /// The name that identifies a single test case. xUnit and MSTest report every case of a
   /// parameterised test under one fully-qualified name and vary only the display name, so the
@@ -259,7 +313,7 @@ module TestItem =
       ParentId = None
       IsRunnable = true
       FullName = fullName
-      DisplayName = testCase.DisplayName
+      DisplayName = TestName.labelBelow (TestName.ancestorNames fullName) testCase.DisplayName
       ExecutorUri = testCase.ExecutorUri |> string
       ProjectFilePath = projFilePath
       TargetFramework = targetFramework
@@ -378,19 +432,23 @@ module TestItem =
     let maybeParentInfo =
       TestNodeUpdate.nonEmptyParentUid node |> Option.bind getParentInfo
 
-    let fullName =
-      // MSTest displays a test by its method name alone, where xUnit displays the name of its type
-      // too, so a display name is qualified by the test's type unless it already is.
+    // MSTest and NUnit display a test by its method name alone, where xUnit and Expecto display
+    // the name of its type or test lists too. The label of a test grouped by its type drops the
+    // name of that type. A reported parent is its own node, so the label below it stays whole:
+    // an Expecto list named "Math.Nested" below the list "Math" is a list of its own.
+    let fullName, label =
       match maybeParentInfo with
-      | Some parentInfo -> $"{parentInfo.FullName}.{displayName}"
+      | Some parentInfo -> $"{parentInfo.FullName}.{displayName}", displayName
       | None ->
         match TestNodeUpdate.tryGetTypeName node with
         | Some typeName ->
-          if displayName.StartsWith($"{typeName}.", StringComparison.Ordinal) then
-            displayName
+          let label = TestName.labelBelow [ typeName ] displayName
+
+          if label <> displayName then
+            displayName, label
           else
-            $"{typeName}.{displayName}"
-        | None -> displayName
+            $"{typeName}.{displayName}", label
+        | None -> displayName, displayName
 
 
     {
@@ -411,7 +469,7 @@ module TestItem =
         )
       IsRunnable = isRunnable
       FullName = fullName
-      DisplayName = displayName
+      DisplayName = label
       ExecutorUri = mtpExecutorUri
       ProjectFilePath = projFilePath
       TargetFramework = targetFramework
@@ -430,33 +488,7 @@ module TestItem =
 /// Builds the test tree: from test names for VSTest, which reports runnable tests alone, and from
 /// the parents and types Microsoft.Testing.Platform reports.
 module TestHierarchy =
-  open System.Text.RegularExpressions
-
-  type private Segment =
-    {
-      Text: string
-      SeparatorBefore: string
-    }
-
-  let private segmentRegex = Regex(@"([+\.]?)([^+\.]+)", RegexOptions.Compiled)
-
-  let private splitSegments (fullName: string) =
-    [
-      for m in segmentRegex.Matches(fullName) ->
-        {
-          Text = m.Groups[2].Value
-          SeparatorBefore = m.Groups[1].Value
-        }
-    ]
-
-  /// The name and each of its ancestors, outermost first.
-  let private namesDownTo (fullName: string) =
-    splitSegments fullName
-    |> List.scan (fun path segment -> $"{path}{segment.SeparatorBefore}{segment.Text}") ""
-    |> List.filter (fun name -> name <> "")
-
-  /// The ancestor names of a fully-qualified test name, outermost first.
-  let private ancestorNames (fullName: string) = namesDownTo fullName |> List.filter (fun name -> name <> fullName)
+  let private ancestorNames = TestName.ancestorNames
 
   let private groupingNode
     (projectFilePath: string)
@@ -469,7 +501,7 @@ module TestHierarchy =
       ParentId = None
       IsRunnable = false
       FullName = fullName
-      DisplayName = (splitSegments fullName |> List.last).Text
+      DisplayName = TestName.lastSegment fullName
       CodeFilePath = None
       CodeLocationRange = None
       ExecutorUri = executorUri
@@ -658,3 +690,35 @@ module TestResult =
       Duration = node.Duration |> Option.defaultValue TimeSpan.Zero
       TestItem = TestItem.ofMtpNodeWithParent getParentInfo projFilePath targetFramework node
     }
+
+/// Maps what a Microsoft.Testing.Platform run reports.
+module MtpRunBatch =
+  /// Whether the update reports a test that started rather than its outcome.
+  let isRunning (node: FsAutoComplete.TestingPlatform.Client.TestNodeUpdate) =
+    node.ExecutionState = Some FsAutoComplete.TestingPlatform.Client.ExecutionState.InProgress
+
+  /// Maps a batch of run updates from one application into the tests that started and the
+  /// results that came in. A test is reported as it starts and again with its outcome.
+  /// A run does not report the parents of its tests again, so the parents the last discovery of
+  /// the application found are passed in, made with `TestItem.ParentNodeInfo.createLookupByMtpId`:
+  /// they give each test the full name discovery gave it.
+  let map
+    (discoveredParents: Map<string, TestItem.ParentNodeInfo>)
+    (projFilePath: string)
+    (targetFramework: string)
+    (updates: FsAutoComplete.TestingPlatform.Client.TestNodeUpdate list)
+    : TestItem list * TestResult list =
+    let reportedParents =
+      TestItem.ParentNodeInfo.createLookupByMtpId projFilePath targetFramework updates
+
+    let parentInfoLookup (uid: string) =
+      discoveredParents
+      |> Map.tryFind uid
+      |> Option.orElseWith (fun () -> reportedParents.TryFind uid)
+
+    let active, finished = updates |> List.partition isRunning
+
+    active
+    |> List.map (TestItem.ofMtpNodeWithParent parentInfoLookup projFilePath targetFramework),
+    finished
+    |> List.map (TestResult.ofMtpNode parentInfoLookup projFilePath targetFramework)

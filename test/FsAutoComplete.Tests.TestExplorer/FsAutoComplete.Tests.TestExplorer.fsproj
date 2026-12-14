@@ -10,6 +10,7 @@
     <Compile Include="TestHierarchyTests.fs" />
     <Compile Include="TestPlatformTests.fs" />
     <Compile Include="MtpMappingTests.fs" />
+    <Compile Include="DisplayNameTests.fs" />
     <Compile Include="MtpDiscoveryTests.fs" />
     <Compile Include="MtpRunTests.fs" />
     <Compile Include="MtpDebuggerTests.fs" />
