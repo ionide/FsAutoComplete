@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.88.1] - 2026-12-15
+
+### Fixed
+
+- [Adding or removing a file that matches a `Compile` glob reloads the project](https://github.com/ionide/FsAutoComplete/pull/1571) - With `<Compile Include="CodeFixes/*.fs" />`, the list of source files stayed the same until the project file was touched. This also works for globs in referenced projects. Recursive globs (`**`) and globs with MSBuild expressions are not watched. (thanks @xgbtxy!)
+
 ## [0.88.0] - 2026-12-14
 
 ### Added

@@ -1139,10 +1139,16 @@ type AdaptiveState
     tryFindProp "MSBuildAllProjects" props
     |> Option.map (fun v -> v.Split(';', StringSplitOptions.RemoveEmptyEntries))
 
+  let workspaceWatches = new Disposables.SerialDisposable()
+  do disposables.Add workspaceWatches
+
   let loadProjects (loader: IWorkspaceLoader) binlogConfig projects =
+    let watchers = new ProjectInputs.GlobWatchers()
+    workspaceWatches.Disposable <- watchers
     logger.debug (Log.setMessageI $"Enter loading projects")
 
     projects
+    |> AMap.mapA (fun (path: string<LocalPath>) timestamp -> ProjectInputs.watch watchers (UMX.untag path) timestamp)
     |> AMap.mapWithAdditionalDependencies (fun projects ->
 
       logger.debug (Log.setMessageI $"Enter loading projects mapWithAdditionalDependencies")
@@ -1180,9 +1186,8 @@ type AdaptiveState
 
 
 
-      let not = ProjectResponse.WorkspaceLoad true |> NotificationEvent.Workspace
-
-      triggerNotification not CancellationToken.None
+      let referenceInputs =
+        ProjectInputs.watchReferences watchers (Utils.normalizePath >> projects.ContainsKey) projectOptions
 
       // Collect other files that should trigger a reload of a project
       let additionalDependencies (p: Types.ProjectOptions) =
@@ -1215,8 +1220,22 @@ type AdaptiveState
       HashMap.ofList
         [
           for p in projectOptions do
-            Utils.normalizePath p.ProjectFileName, (p, additionalDependencies p)
+            let dependencies =
+              [
+                yield! referenceInputs p
+                for dep in additionalDependencies p do
+                  yield dep :> IAdaptiveValue
+              ]
+
+            Utils.normalizePath p.ProjectFileName, (p, dependencies)
         ])
+    |> AMap.toAVal
+    |> AVal.map (fun loaded ->
+      // A client can add files as soon as it receives this notification.
+      // Force the map, including referenced projects' watchers, first.
+      let notification = ProjectResponse.WorkspaceLoad true |> NotificationEvent.Workspace
+      triggerNotification notification CancellationToken.None
+      loaded)
 
   let openFilesTokens =
     ConcurrentDictionary<string<LocalPath>, CancellationTokenSource>()
@@ -1322,7 +1341,9 @@ type AdaptiveState
 
 
       match wsp with
-      | AdaptiveWorkspaceChosen.NotChosen -> return HashMap.empty
+      | AdaptiveWorkspaceChosen.NotChosen ->
+        workspaceWatches.Disposable <- noopDisposable
+        return HashMap.empty
       | AdaptiveWorkspaceChosen.Projs projects ->
         let! loader =
           loader
@@ -1334,7 +1355,7 @@ type AdaptiveState
 
         // need to bind to a single value to keep the threadpool from being exhausted as LoadingProjects can be a long running operation
         // and when other adaptive values await on this, the scheduler won't block those other tasks
-        let! projects = loadProjects loader binlogConfig projects |> AMap.toAVal
+        let! projects = loadProjects loader binlogConfig projects
 
         and! checker = checker
         checker.ClearCaches()

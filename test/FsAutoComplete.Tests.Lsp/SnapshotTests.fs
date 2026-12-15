@@ -135,11 +135,81 @@ let awaitOutOfDate (o: amap<_, _>) =
       settled.Value <- not content.OutOfDate
   }
 
+let private testGlobChanges name check =
+  testCaseAsync name
+  <| async {
+    use tmp = Helpers.DisposableDirectory.From Projects.Simple.simpleProjectDir
+    let project = Projects.Simple.projects tmp.DirectoryInfo |> List.head
+    let directory = tmp.DirectoryInfo.CreateSubdirectory("Generated").FullName
+    let source = directory </> "A.fs"
+    File.WriteAllText(source, "module A")
+
+    File.WriteAllText(
+      project.FullName,
+      """<Project><ItemGroup><Compile Include="Generated/*.fs" /></ItemGroup></Project>"""
+    )
+
+    use watchers = new ProjectInputs.GlobWatchers()
+
+    let inputs =
+      ASet.single project.FullName
+      |> ASet.mapAtoAMap (fun path -> ProjectInputs.watch watchers path DateTime.MinValue)
+
+    let expectFiles expected =
+      let _, files = AMap.force inputs |> HashMap.find project.FullName
+      Expect.equal (files |> Seq.map Path.GetFileName |> Set.ofSeq) expected "Compile glob membership"
+
+    let change action =
+      async {
+        let pending = awaitOutOfDate inputs
+        action ()
+        do! pending |> Async.AwaitTask
+      }
+
+    expectFiles (Set.singleton "A.fs")
+    do! check directory change expectFiles
+  }
+
 let snapshotTests loaders toolsPath =
 
   testList
     "ProjectWorkspace"
     [
+      testGlobChanges "Compile glob drops an atomically replaced file when deleted"
+      <| fun directory change expectFiles ->
+        async {
+          let file = directory </> "A.fs"
+
+          do!
+            change (fun () ->
+              File.WriteAllText(file + ".tmp", "module A\nlet value = 1")
+              File.Move(file + ".tmp", file, true))
+
+          expectFiles (Set.singleton "A.fs")
+          do! change (fun () -> File.Delete file)
+          expectFiles Set.empty
+        }
+
+      testGlobChanges "Compile glob watches new files after deleting and recreating the directory"
+      <| fun directory change expectFiles ->
+        async {
+          do!
+            change (fun () ->
+              File.Delete(directory </> "A.fs")
+              Directory.Delete directory)
+
+          expectFiles Set.empty
+
+          do!
+            change (fun () ->
+              Directory.CreateDirectory directory |> ignore
+              File.WriteAllText(directory </> "B.fs", "module B"))
+
+          expectFiles (Set.singleton "B.fs")
+          do! change (fun () -> File.WriteAllText(directory </> "C.fs", "module C"))
+          expectFiles (set [ "B.fs"; "C.fs" ])
+        }
+
       for (loaderName, workspaceLoaderFactory) in loaders do
         testSequencedGroup loaderName
         <| testList
@@ -168,6 +238,150 @@ let snapshotTests loaders toolsPath =
                 1
                 loadedCalls
                 "Load Projects should only get called once after doing nothing that should trigger a reload"
+            }
+
+            testCaseAsync "Compile glob membership changes reload the project"
+            <| async {
+              let (loader: IWorkspaceLoader) = workspaceLoaderFactory toolsPath
+              use dDir = Helpers.DisposableDirectory.From Projects.Simple.simpleProjectDir
+              let project = Projects.Simple.projects dDir.DirectoryInfo |> List.head
+              let dir = dDir.DirectoryInfo.CreateSubdirectory "CodeFixes"
+              let added = dir.FullName </> "Added.fs"
+
+              File.WriteAllText(
+                project.FullName,
+                File
+                  .ReadAllText(project.FullName)
+                  .Replace(
+                    """<Compile Include="Program.fs" />""",
+                    """<Compile Include="CodeFixes/*.fsi" />
+    <Compile Include="CodeFixes\*.fs" />
+    <Compile Include="Program.fs" />"""
+                  )
+              )
+
+              do! Dotnet.restore project
+              let mutable loads = 0
+
+              use watchers = new ProjectInputs.GlobWatchers()
+
+              let projects =
+                ASet.single project.FullName
+                |> ASet.mapAtoAMap AdaptiveFile.GetLastWriteTimeUtc
+                |> AMap.mapA (ProjectInputs.watch watchers)
+                |> AMap.mapWithAdditionalDependencies (fun changed ->
+                  loads <- loads + 1
+
+                  loader.LoadProjects(changed.ToKeyList())
+                  |> Seq.map (fun p -> p.ProjectFileName, (p.SourceFiles, List.empty<aval<DateTime>>))
+                  |> HashMap.ofSeq)
+
+              let hasAddedFile () =
+                projects
+                |> AMap.force
+                |> HashMap.toSeq
+                |> Seq.exists (fun (_, files) ->
+                  files |> List.exists (fun file -> normalizeUntag file = normalizeUntag added))
+
+              let change action =
+                async {
+                  let pending = awaitOutOfDate projects
+                  action ()
+                  do! pending |> Async.AwaitTask
+                }
+
+              Expect.isFalse (hasAddedFile ()) "The empty glob is watched"
+              do! change (fun () -> File.WriteAllText(added, "module Added"))
+              Expect.isTrue (hasAddedFile ()) "Adding a source updates the file list"
+              let moved = dDir.DirectoryInfo.FullName </> "Moved"
+              do! change (fun () -> Directory.Move(dir.FullName, moved))
+              Expect.isFalse (hasAddedFile ()) "Moving the glob directory away drops its files"
+              do! change (fun () -> Directory.Move(moved, dir.FullName))
+              Expect.isTrue (hasAddedFile ()) "Moving the directory back restores its files"
+              let afterAdd = loads
+
+              do!
+                change (fun () ->
+                  File.AppendAllText(added, "\nlet x = 1")
+                  File.WriteAllText(dir.FullName </> "notes.txt", "ignored"))
+
+              Expect.equal loads afterAdd "Content edits and unrelated files do not reload the project"
+              do! change (fun () -> File.Delete added)
+              Expect.isFalse (hasAddedFile ()) "Removing the last match updates the file list"
+              Expect.isGreaterThan loads afterAdd "The project was reloaded"
+            }
+
+            testCaseAsync "Compile globs in a referenced project reload the workspace root"
+            <| async {
+              let (loader: IWorkspaceLoader) = workspaceLoaderFactory toolsPath
+
+              use dDir =
+                Helpers.DisposableDirectory.From Projects.MultiProjectScenario1.multiProjectScenario1Dir
+
+              let app = Projects.MultiProjectScenario1.Console1.projectIn dDir.DirectoryInfo
+              let library = Projects.MultiProjectScenario1.Library1.projectIn dDir.DirectoryInfo
+              let dir = library.DirectoryName </> "Generated" </> "Sources"
+              let added = dir </> "Added.fs"
+
+              File.WriteAllText(
+                library.FullName,
+                File
+                  .ReadAllText(library.FullName)
+                  .Replace(
+                    "</Project>",
+                    """<Choose>
+  <When Condition="'$(Configuration)' != 'Disabled'">
+    <ItemGroup><Compile Include="Generated/Sources/*.fs" /></ItemGroup>
+  </When>
+</Choose>
+</Project>"""
+                  )
+              )
+
+              do! Dotnet.restore app
+              let mutable loads = 0
+
+              use watchers = new ProjectInputs.GlobWatchers()
+
+              let projects =
+                ASet.single app.FullName
+                |> ASet.mapAtoAMap AdaptiveFile.GetLastWriteTimeUtc
+                |> AMap.mapA (ProjectInputs.watch watchers)
+                |> AMap.mapWithAdditionalDependencies (fun changed ->
+                  loads <- loads + 1
+                  let roots = changed.ToKeyList()
+                  let loaded = loader.LoadProjects roots |> Seq.toList
+                  let inputs = ProjectInputs.watchReferences watchers changed.ContainsKey loaded
+
+                  loaded
+                  |> Seq.map (fun p -> p.ProjectFileName, (p.SourceFiles, inputs p))
+                  |> HashMap.ofSeq)
+
+              let hasAddedFile () =
+                AMap.force projects
+                |> HashMap.find library.FullName
+                |> List.exists (fun path -> normalizeUntag path = normalizeUntag added)
+
+              let change action =
+                async {
+                  let pending = awaitOutOfDate projects
+                  action ()
+                  do! pending |> Async.AwaitTask
+                }
+
+              Expect.isFalse (hasAddedFile ()) "Only the app was selected and the library glob has no matches"
+
+              do!
+                change (fun () ->
+                  Directory.CreateDirectory dir |> ignore
+                  File.WriteAllText(added, "module Added"))
+
+              Expect.isTrue (hasAddedFile ()) "Creating two directories and a file updates the referenced project"
+              let afterAdd = loads
+              do! change (fun () -> File.WriteAllText(dir </> "notes.txt", "ignored"))
+              Expect.equal loads afterAdd "A non-matching library file does not reload the app"
+              do! change (fun () -> File.Delete added)
+              Expect.isFalse (hasAddedFile ()) "Removing the last match updates the referenced project"
             }
 
             testCaseAsync "Adding nuget package should cause project load"

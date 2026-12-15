@@ -205,9 +205,25 @@ module AMap =
       | None -> HashSet.empty
 
 
+  // A filtered directory can be marked out of date by an unrelated file.
+  // Compare the dependency values before starting an expensive new batch.
+  type private WithDependencies<'T>(value: 'T, dependencies: IAdaptiveValue array) =
+    inherit AVal.AbstractVal<'T>()
+    let mutable previous = [||]
+
+    override _.Compute token =
+      previous <- dependencies |> Array.map (fun dep -> dep.GetValueUntyped token)
+      value
+
+    member this.HasChanged token =
+      let before = previous
+      (this :> aval<_>).GetValue token |> ignore
+      before <> previous
+
   /// Reader for batchRecalculate operations.
   [<Sealed>]
-  type BatchRecalculateDirty<'k, 'a, 'b>(input: amap<'k, 'a>, mapping: HashMap<'k, 'a> -> HashMap<'k, aval<'b>>) =
+  type BatchRecalculateDirty<'k, 'a, 'b>(input: amap<'k, 'a>, mapping: HashMap<'k, 'a> -> HashMap<'k, aval<'b>>) as self
+    =
     inherit AbstractReader<HashMapDelta<'k, 'b>>(HashMapDelta.empty)
 
     let reader = input.GetReader()
@@ -216,6 +232,19 @@ module AMap =
     let mutable cache: HashMap<'k, aval<'b>> = HashMap.Empty
     let mutable targets = MultiSetMap.empty<aval<'b>, 'k>
     let mutable dirty = HashMap.empty<'k, aval<'b>>
+
+    let forget i =
+      cache <-
+        match HashMap.tryRemove i cache with
+        | Some(o, remainingCache) ->
+          let rem, rest = MultiSetMap.remove o i targets
+          targets <- rest
+
+          if rem then
+            o.Outputs.Remove self |> ignore
+
+          remainingCache
+        | None -> cache
 
     let consumeDirty () =
       lock cacheLock (fun () ->
@@ -251,17 +280,7 @@ module AMap =
         ||> HashMap.fold (fun (sets, rems) i op ->
           dirty <- HashMap.remove i dirty
 
-          cache <-
-            match HashMap.tryRemove i cache with
-            | Some(o, remainingCache) ->
-              let rem, rest = MultiSetMap.remove o i targets
-              targets <- rest
-
-              if rem then
-                o.Outputs.Remove x |> ignore
-
-              remainingCache
-            | None -> cache
+          forget i
 
           match op with
           | Set v -> HashMap.add i v sets, rems
@@ -272,12 +291,23 @@ module AMap =
 
       let setOps =
         (setOps, dirty)
-        ||> HashMap.fold (fun s k _ ->
-          match HashMap.tryFind k old with
-          | Some v -> HashMap.add k v s
-          | None -> s)
+        ||> HashMap.fold (fun s k source ->
+          match HashMap.tryFind k old, source with
+          | None, _ -> s
+          | Some _, (:? WithDependencies<'b> as value) when not (value.HasChanged t) -> s
+          | Some v, _ -> HashMap.add k v s)
 
-      for i, k in mapping setOps do
+      // A directory watcher can be invalidated without changing the filtered
+      // set of files. Don't start another batch for an unchanged input.
+      let batch =
+        if not old.IsEmpty && setOps.IsEmpty && removeOps.IsEmpty then
+          HashMap.empty
+        else
+          mapping setOps
+
+      for i, k in batch do
+        // A reload can replace dependencies even when its input key did not change.
+        forget i
         cache <- HashMap.add i k cache
         let v = k.GetValue t
         targets <- MultiSetMap.add k i targets
@@ -338,7 +368,8 @@ module AMap =
     =
     let mapping =
       mapping
-      >> HashMap.map (fun _ v -> AVal.constant v |> AVal.mapWithAdditionalDependencies id)
+      >> HashMap.map (fun _ (value, deps) ->
+        WithDependencies(value, deps |> Seq.map (fun d -> d :> IAdaptiveValue) |> Seq.toArray) :> aval<_>)
 
     batchRecalcDirty mapping map
 
