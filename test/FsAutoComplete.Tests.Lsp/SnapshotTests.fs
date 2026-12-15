@@ -135,11 +135,81 @@ let awaitOutOfDate (o: amap<_, _>) =
       settled.Value <- not content.OutOfDate
   }
 
+let private testGlobChanges name check =
+  testCaseAsync name
+  <| async {
+    use tmp = Helpers.DisposableDirectory.From Projects.Simple.simpleProjectDir
+    let project = Projects.Simple.projects tmp.DirectoryInfo |> List.head
+    let directory = tmp.DirectoryInfo.CreateSubdirectory("Generated").FullName
+    let source = directory </> "A.fs"
+    File.WriteAllText(source, "module A")
+
+    File.WriteAllText(
+      project.FullName,
+      """<Project><ItemGroup><Compile Include="Generated/*.fs" /></ItemGroup></Project>"""
+    )
+
+    use watchers = new ProjectInputs.GlobWatchers()
+
+    let inputs =
+      ASet.single project.FullName
+      |> ASet.mapAtoAMap (fun path -> ProjectInputs.watch watchers path DateTime.MinValue)
+
+    let expectFiles expected =
+      let _, files = AMap.force inputs |> HashMap.find project.FullName
+      Expect.equal (files |> Seq.map Path.GetFileName |> Set.ofSeq) expected "Compile glob membership"
+
+    let change action =
+      async {
+        let pending = awaitOutOfDate inputs
+        action ()
+        do! pending |> Async.AwaitTask
+      }
+
+    expectFiles (Set.singleton "A.fs")
+    do! check directory change expectFiles
+  }
+
 let snapshotTests loaders toolsPath =
 
   testList
     "ProjectWorkspace"
     [
+      testGlobChanges "Compile glob drops an atomically replaced file when deleted"
+      <| fun directory change expectFiles ->
+        async {
+          let file = directory </> "A.fs"
+
+          do!
+            change (fun () ->
+              File.WriteAllText(file + ".tmp", "module A\nlet value = 1")
+              File.Move(file + ".tmp", file, true))
+
+          expectFiles (Set.singleton "A.fs")
+          do! change (fun () -> File.Delete file)
+          expectFiles Set.empty
+        }
+
+      testGlobChanges "Compile glob watches new files after deleting and recreating the directory"
+      <| fun directory change expectFiles ->
+        async {
+          do!
+            change (fun () ->
+              File.Delete(directory </> "A.fs")
+              Directory.Delete directory)
+
+          expectFiles Set.empty
+
+          do!
+            change (fun () ->
+              Directory.CreateDirectory directory |> ignore
+              File.WriteAllText(directory </> "B.fs", "module B"))
+
+          expectFiles (Set.singleton "B.fs")
+          do! change (fun () -> File.WriteAllText(directory </> "C.fs", "module C"))
+          expectFiles (set [ "B.fs"; "C.fs" ])
+        }
+
       for (loaderName, workspaceLoaderFactory) in loaders do
         testSequencedGroup loaderName
         <| testList
@@ -193,10 +263,12 @@ let snapshotTests loaders toolsPath =
               do! Dotnet.restore project
               let mutable loads = 0
 
+              use watchers = new ProjectInputs.GlobWatchers()
+
               let projects =
                 ASet.single project.FullName
                 |> ASet.mapAtoAMap AdaptiveFile.GetLastWriteTimeUtc
-                |> AMap.mapA ProjectInputs.watch
+                |> AMap.mapA (ProjectInputs.watch watchers)
                 |> AMap.mapWithAdditionalDependencies (fun changed ->
                   loads <- loads + 1
 
@@ -269,15 +341,17 @@ let snapshotTests loaders toolsPath =
               do! Dotnet.restore app
               let mutable loads = 0
 
+              use watchers = new ProjectInputs.GlobWatchers()
+
               let projects =
                 ASet.single app.FullName
                 |> ASet.mapAtoAMap AdaptiveFile.GetLastWriteTimeUtc
-                |> AMap.mapA ProjectInputs.watch
+                |> AMap.mapA (ProjectInputs.watch watchers)
                 |> AMap.mapWithAdditionalDependencies (fun changed ->
                   loads <- loads + 1
                   let roots = changed.ToKeyList()
                   let loaded = loader.LoadProjects roots |> Seq.toList
-                  let inputs = ProjectInputs.watchReferences changed.ContainsKey loaded
+                  let inputs = ProjectInputs.watchReferences watchers changed.ContainsKey loaded
 
                   loaded
                   |> Seq.map (fun p -> p.ProjectFileName, (p.SourceFiles, inputs p))

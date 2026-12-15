@@ -7,6 +7,7 @@ open FsAutoComplete.Utils.Tracing
 module ProjectInputs =
   open System.IO
   open System.Xml.Linq
+  open System.Reactive.Disposables
   open Ionide.ProjInfo.Types
   open FsAutoComplete.Utils
   open FSharp.Data.Adaptive
@@ -22,94 +23,144 @@ module ProjectInputs =
       let ns = project.Root.Name.Namespace
       let wildcards = [| '*'; '?' |]
 
-      project.Root.Descendants(ns + "ItemGroup")
-      |> Seq.filter (fun group -> group.Ancestors(ns + "Target") |> Seq.isEmpty)
-      |> Seq.collect (fun group -> group.Elements(ns + "Compile"))
-      |> Seq.choose (fun item -> item.Attribute(XName.Get "Include") |> Option.ofObj)
-      |> Seq.collect (fun attr ->
-        attr.Value.Split(';', StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries))
-      |> Seq.choose (fun spec ->
-        let spec = spec.Replace('\\', '/')
-        let pattern = Path.GetFileName spec
-        let directory = Path.GetDirectoryName spec
+      let splitOptions =
+        StringSplitOptions.TrimEntries ||| StringSplitOptions.RemoveEmptyEntries
 
-        if
-          pattern.IndexOfAny wildcards >= 0
-          && directory.IndexOfAny wildcards < 0
-          && not (spec.Contains("$(") || spec.Contains("@(") || spec.Contains("%("))
-        then
-          Some(Path.GetFullPath(Path.Combine(root, directory)), pattern)
-        else
-          None)
-      |> Seq.groupBy fst
-      |> Seq.map (fun (directory, patterns) -> directory, patterns |> Seq.map snd |> Set.ofSeq)
-      |> Seq.toList
+      let isGlob (spec: string) =
+        (Path.GetFileName spec).IndexOfAny wildcards >= 0
+        && (Path.GetDirectoryName spec).IndexOfAny wildcards < 0
+        && not (spec.Contains("$(") || spec.Contains("@(") || spec.Contains("%("))
+
+      [
+        for item in project.Descendants(ns + "Compile") do
+          let includes = item.Attribute(XName.Get "Include")
+
+          if not (isNull includes) && (item.Ancestors(ns + "Target") |> Seq.isEmpty) then
+            for spec in includes.Value.Split(';', splitOptions) do
+              let spec = spec.Replace('\\', '/')
+
+              if isGlob spec then
+                Path.GetFullPath(Path.Combine(root, Path.GetDirectoryName spec)), Path.GetFileName spec
+      ]
+      |> List.groupBy fst
+      |> List.map (fun (directory, globs) -> directory, globs |> List.map snd |> Set.ofList)
     with
     | :? IOException
     | :? UnauthorizedAccessException
     | :? System.Xml.XmlException
     | :? ArgumentException -> [] // Leave reporting invalid projects to the workspace loader.
 
-  // Watch the entry in its parent too. A watcher inside a directory does
-  // not report its own rename. Start at the nearest existing ancestor.
-  let rec private directories (dir: DirectoryInfo) =
-    match dir.Parent with
-    | null -> if dir.Exists then ASet.single dir else ASet.empty
-    | parent ->
-      let parents =
-        if parent.Exists then
-          ASet.single parent
-        else
-          directories parent
+  // A rename over an existing file can look like a second add. Use notifications
+  // only to invalidate the snapshot; the directory is the source of membership.
+  let private watchDirectory (lifetime: CompositeDisposable) (directory: string) =
+    let current = new SerialDisposable()
+    lifetime.Add current
+    let directoryChanges = cval 0
+    let invalidate (changes: cval<int>) = transact (fun () -> changes.Value <- changes.Value + 1)
 
-      let comparison =
-        if OperatingSystem.IsWindows() then
-          StringComparison.OrdinalIgnoreCase
-        else
-          StringComparison.Ordinal
+    directoryChanges
+    |> AVal.bind (fun _ ->
+      let watches = new CompositeDisposable()
 
-      parents
-      |> ASet.collect (fun parent ->
-        AdaptiveDirectory.GetFileSystemEntries parent.FullName
-        |> ASet.choose (function
-          | :? DirectoryInfo as child when child.Name.Equals(dir.Name, comparison) -> Some child
-          | _ -> None))
+      let watch path filter notify changes =
+        let watcher = new FileSystemWatcher(path, filter, NotifyFilter = notify)
+        watches.Add watcher
+        watcher.Created.Add(fun _ -> invalidate changes)
+        watcher.Deleted.Add(fun _ -> invalidate changes)
+        watcher.Renamed.Add(fun _ -> invalidate changes)
+        watcher.Error.Add(fun _ -> invalidate directoryChanges)
+        watcher.EnableRaisingEvents <- true
 
-  let private watchDirectory (directory, patterns: Set<string>) =
-    let matches (file: FileInfo) =
+      // The watcher inside a deleted directory cannot see its replacement.
+      // Rebind from the nearest existing parent, even if the path is identical.
+      let rec watchEntry (dir: DirectoryInfo) =
+        match dir.Parent with
+        | null -> ()
+        | parent when parent.Exists -> watch parent.FullName dir.Name NotifyFilters.DirectoryName directoryChanges
+        | parent -> watchEntry parent
+
+      let files =
+        try
+          watchEntry (DirectoryInfo directory)
+
+          if Directory.Exists directory then
+            let changes = cval 0
+            watch directory "*" NotifyFilters.FileName changes
+
+            changes
+            |> AVal.map (fun _ ->
+              try
+                Directory.GetFiles directory
+              with
+              | :? IOException
+              | :? UnauthorizedAccessException -> [||])
+          else
+            AVal.constant [||]
+        with
+        | :? IOException
+        | :? UnauthorizedAccessException
+        | :? ArgumentException -> AVal.constant [||]
+
+      current.Disposable <- watches
+      files)
+
+  // Share a directory watch across the workspace's roots and their references.
+  type GlobWatchers() =
+    let lifetime = new CompositeDisposable()
+    let directories = Collections.Generic.Dictionary<string, aval<string array>>()
+
+    member _.Files directory =
+      lock directories (fun () ->
+        match directories.TryGetValue directory with
+        | true, files -> files
+        | false, _ ->
+          let files = watchDirectory lifetime directory
+          directories.Add(directory, files)
+          files)
+
+    interface IDisposable with
+      member _.Dispose() = lifetime.Dispose()
+
+  let watch (watchers: GlobWatchers) (path: string) (timestamp: DateTime) =
+    let matches (patterns: Set<string>) (file: string) =
+      let name = Path.GetFileName file
+
       patterns
-      |> Set.exists (fun pattern -> Enumeration.FileSystemName.MatchesSimpleExpression(pattern, file.Name))
+      |> Set.exists (fun pattern -> Enumeration.FileSystemName.MatchesSimpleExpression(pattern, name))
 
-    directories (DirectoryInfo directory)
-    |> ASet.collect (fun dir -> AdaptiveDirectory.GetFiles dir.FullName)
-    |> ASet.filter matches
-    |> ASet.map (fun file -> file.FullName)
+    let inputs =
+      compileGlobs path
+      |> List.map (fun (directory, patterns) -> watchers.Files directory, patterns)
 
-  let watch (path: string) (timestamp: DateTime) =
-    compileGlobs path
-    |> ASet.ofList
-    |> ASet.collect watchDirectory
-    |> ASet.toAVal
-    |> AVal.map (fun names -> timestamp, names)
+    if inputs.IsEmpty then
+      AVal.constant (timestamp, HashSet.empty)
+    else
+      AVal.custom (fun token ->
+        let names =
+          inputs
+          |> Seq.collect (fun (files, patterns) -> files.GetValue token |> Seq.filter (matches patterns))
+          |> HashSet.ofSeq
+
+        timestamp, names)
 
   // Only the workspace roots are inputs of the adaptive map. Attach each
   // implicit project's inputs to the root that loaded it, using the graph
   // already evaluated by MSBuild rather than parsing ProjectReference items.
-  let watchReferences (isRoot: string -> bool) (loaded: ProjectOptions list) =
+  let watchReferences watchers (inReloadBatch: string -> bool) (loaded: ProjectOptions list) =
     let references =
       loaded
       |> Seq.choose (fun p ->
         let path = normalizePath p.ProjectFileName
 
         if
-          isRoot p.ProjectFileName
+          inReloadBatch p.ProjectFileName
           || not (p.ProjectFileName.EndsWith(".fsproj", StringComparison.OrdinalIgnoreCase))
         then
           None
         else
           let inputs =
             AdaptiveFile.GetLastWriteTimeUtc p.ProjectFileName
-            |> AVal.bind (watch p.ProjectFileName)
+            |> AVal.bind (watch watchers p.ProjectFileName)
 
           Some(path, (p, inputs :> IAdaptiveValue)))
       |> HashMap.ofSeq
@@ -129,7 +180,7 @@ module ProjectInputs =
             | _ -> ()
         ]
 
-      if references.IsEmpty || not (isRoot root.ProjectFileName) then
+      if references.IsEmpty || not (inReloadBatch root.ProjectFileName) then
         []
       else
         visit root

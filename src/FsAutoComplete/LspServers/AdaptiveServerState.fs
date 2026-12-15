@@ -1132,11 +1132,16 @@ type AdaptiveState
     tryFindProp "MSBuildAllProjects" props
     |> Option.map (fun v -> v.Split(';', StringSplitOptions.RemoveEmptyEntries))
 
+  let workspaceWatches = new Disposables.SerialDisposable()
+  do disposables.Add workspaceWatches
+
   let loadProjects (loader: IWorkspaceLoader) binlogConfig projects =
+    let watchers = new ProjectInputs.GlobWatchers()
+    workspaceWatches.Disposable <- watchers
     logger.debug (Log.setMessageI $"Enter loading projects")
 
     projects
-    |> AMap.mapA (fun (path: string<LocalPath>) timestamp -> ProjectInputs.watch (UMX.untag path) timestamp)
+    |> AMap.mapA (fun (path: string<LocalPath>) timestamp -> ProjectInputs.watch watchers (UMX.untag path) timestamp)
     |> AMap.mapWithAdditionalDependencies (fun projects ->
 
       logger.debug (Log.setMessageI $"Enter loading projects mapWithAdditionalDependencies")
@@ -1171,7 +1176,7 @@ type AdaptiveState
 
 
       let referenceInputs =
-        ProjectInputs.watchReferences (Utils.normalizePath >> projects.ContainsKey) projectOptions
+        ProjectInputs.watchReferences watchers (Utils.normalizePath >> projects.ContainsKey) projectOptions
 
       // Collect other files that should trigger a reload of a project
       let additionalDependencies (p: Types.ProjectOptions) =
@@ -1319,7 +1324,9 @@ type AdaptiveState
 
 
       match wsp with
-      | AdaptiveWorkspaceChosen.NotChosen -> return HashMap.empty
+      | AdaptiveWorkspaceChosen.NotChosen ->
+        workspaceWatches.Disposable <- noopDisposable
+        return HashMap.empty
       | AdaptiveWorkspaceChosen.Projs projects ->
         let! loader =
           loader
