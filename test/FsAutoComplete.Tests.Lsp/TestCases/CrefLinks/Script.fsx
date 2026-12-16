@@ -4,3 +4,8 @@
 let x = 1
 
 x
+
+/// Adds one to a number.
+let addOne n = n + 1
+
+let noDocs n = n + 1
