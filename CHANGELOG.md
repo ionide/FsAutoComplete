@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.88.2] - 2026-12-16
+
+### Fixed
+
+- [Show documentation for symbols defined in the open file](https://github.com/ionide/FsAutoComplete/pull/1573) - "Open the documentation" showed a doc comment error instead of the signature and the comment. A symbol without a doc comment no longer shows a "Description" heading with nothing below it. (closes [#1572](https://github.com/ionide/FsAutoComplete/issues/1572))
+
 ## [0.88.1] - 2026-12-15
 
 ### Fixed
