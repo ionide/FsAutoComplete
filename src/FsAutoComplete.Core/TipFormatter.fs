@@ -1418,6 +1418,8 @@ type TipFormatterResult<'T> =
 let private tryGetXmlDocMember (xmlDoc: FSharpXmlDoc) =
   try
     match xmlDoc with
+    | FSharpXmlDoc.FromXmlText xmldoc when xmldoc.IsEmpty -> TryGetXmlDocMemberResult.None
+
     | FSharpXmlDoc.FromXmlText xmldoc ->
 
       let document = xmldoc.GetXmlText()
@@ -1444,6 +1446,9 @@ let private tryGetXmlDocMember (xmlDoc: FSharpXmlDoc) =
       let xmlDoc = XmlDocMember(doc, indentationSize, 0)
 
       TryGetXmlDocMemberResult.Some xmlDoc
+
+    // A symbol of the code being edited has no assembly on disk, so there is no XML file to look in.
+    | FSharpXmlDoc.FromXmlFile(dllFile, _) when String.IsNullOrEmpty dllFile -> TryGetXmlDocMemberResult.None
 
     | FSharpXmlDoc.FromXmlFile(dllFile, memberName) ->
       match getXmlDoc dllFile with

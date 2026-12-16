@@ -197,4 +197,40 @@ let tests state =
           | Ok _ -> failtest "Could not deserialize the documentationSymbol response"
           | Error e -> failtestf "documentationSymbol request errored: %A" e
         })
+
+      testCaseAsync
+        "documentationSymbol returns the signature and doc comment of a symbol defined in the open file"
+        (async {
+          let! (_, scriptPath) = server
+
+          match!
+            documentationForSymbol "M:Script.addOne(System.Int32)" "Script" (Some scriptPath) (Some 8) (Some 4)
+          with
+          | Ok(Some(As(model: FsAutoComplete.CommandResponse.DocumentationDescription))) ->
+            Expect.stringContains model.Signature "addOne" "documentationSymbol should render the signature of addOne"
+
+            Expect.stringContains
+              model.Comment
+              "Adds one to a number."
+              "documentationSymbol should render the doc comment from the source"
+          | Ok None -> failtest "documentationSymbol returned None; expected documentation for addOne"
+          | Ok _ -> failtest "Could not deserialize the documentationSymbol response"
+          | Error e -> failtestf "documentationSymbol request errored: %A" e
+        })
+
+      testCaseAsync
+        "documentationSymbol returns an empty comment for a symbol without a doc comment"
+        (async {
+          let! (_, scriptPath) = server
+
+          match!
+            documentationForSymbol "M:Script.noDocs(System.Int32)" "Script" (Some scriptPath) (Some 10) (Some 4)
+          with
+          | Ok(Some(As(model: FsAutoComplete.CommandResponse.DocumentationDescription))) ->
+            Expect.stringContains model.Signature "noDocs" "documentationSymbol should render the signature of noDocs"
+            Expect.equal model.Comment "" "documentationSymbol should not render a heading without content"
+          | Ok None -> failtest "documentationSymbol returned None; expected the signature of noDocs"
+          | Ok _ -> failtest "Could not deserialize the documentationSymbol response"
+          | Error e -> failtestf "documentationSymbol request errored: %A" e
+        })
     ]
