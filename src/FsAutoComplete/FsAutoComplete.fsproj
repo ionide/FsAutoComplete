@@ -19,6 +19,7 @@
     <PackAsTool>true</PackAsTool>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="FsAutoComplete.Tests.Lsp" />
     <None Include="../../README.md" Pack="true" PackagePath="\" />
     <None Include="logo.png" Pack="true" PackagePath="\" />
     <None Include="../FsAutoComplete.TestingPlatform.Client/LICENSE" Pack="true" PackagePath="licenses/FsAutoComplete.TestingPlatform.Client/" />

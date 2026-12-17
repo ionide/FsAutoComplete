@@ -413,6 +413,78 @@ let snapshotTests loaders toolsPath =
                 "Load Projects should have gotten called again after adding a nuget package"
             }
 
+            testCaseAsync "Source file index tracks linked files and project option changes"
+            <| async {
+              use dir =
+                Helpers.DisposableDirectory.From Projects.MultiProjectScenario1.multiProjectScenario1Dir
+
+              let app = Projects.MultiProjectScenario1.Console1.projectIn dir.DirectoryInfo
+              let library = Projects.MultiProjectScenario1.Library1.projectIn dir.DirectoryInfo
+
+              let shared =
+                (Projects.MultiProjectScenario1.Library1.libraryFileIn dir.DirectoryInfo).FullName
+
+              do! Dotnet.restore app
+
+              let loader: IWorkspaceLoader = workspaceLoaderFactory toolsPath
+              let initial = createProjectA [ app; library ] loader ignore |> AMap.force
+              let appKey = normalizePath app.FullName
+              let libKey = normalizePath library.FullName
+              let original = initial[appKey]
+              let lib = initial[libKey]
+
+              let loaded (options: Types.ProjectOptions) : FsAutoComplete.Lsp.LoadedProject =
+                {
+                  ProjectOptions = options
+                  LanguageVersion = FsAutoComplete.FCSPatches.LanguageVersionShim.fromOtherOptions options.OtherOptions
+                  FSharpProjectCompilerOptions = AVal.custom (fun _ -> failtest "Indexing forced a compiler snapshot")
+                }
+
+              let roots = cmap [ libKey, loaded lib; appKey, loaded original ]
+              let index = FsAutoComplete.Lsp.SourceFileIndex.create roots
+
+              let check expected =
+                let actual =
+                  (AMap.force index).[normalizePath shared]
+                  |> List.map _.ProjectOptions
+                  |> List.sortBy _.ProjectFileName
+
+                Expect.equal actual expected "Linked file exposes the latest full project options"
+
+              let replace options = transact (fun () -> roots[appKey] <- loaded options)
+
+              let linked =
+                { original with
+                    SourceFiles = shared :: original.SourceFiles
+                }
+
+              let metadata =
+                { linked with
+                    AllProperties = linked.AllProperties.Add("IndexTestProperty", Set.singleton "changed")
+                }
+
+              let defined =
+                { metadata with
+                    OtherOptions = "--define:INDEX_TEST" :: metadata.OtherOptions
+                }
+
+              check [ lib ]
+              replace linked
+              check [ linked; lib ]
+              replace metadata
+              check [ metadata; lib ]
+              replace defined
+              check [ defined; lib ]
+              replace original
+              check [ lib ]
+              replace linked
+              check [ linked; lib ]
+              transact (fun () -> roots.Remove appKey |> ignore)
+              check [ lib ]
+              replace linked
+              check [ linked; lib ]
+            }
+
             testCaseAsync "Create snapshot"
             <| async {
               let (loader: IWorkspaceLoader) = workspaceLoaderFactory toolsPath

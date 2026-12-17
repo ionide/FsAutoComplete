@@ -41,6 +41,9 @@ type LoadedProject =
   override Equals: other: obj -> bool
   member ProjectFileName: string
 
+module internal SourceFileIndex =
+  val create: projects: amap<string<LocalPath>, LoadedProject> -> amap<string<LocalPath>, LoadedProject list>
+
 type AdaptiveState =
   new:
     lspClient: FSharpLspClient *
