@@ -144,6 +144,36 @@ type LoadedProject =
 
   member x.ProjectFileName = x.ProjectOptions.ProjectFileName
 
+module internal SourceFileIndex =
+  // Hashing a project walks its MSBuild metadata. Reuse the hash for every
+  // source file until the project options change.
+  [<Sealed>]
+  type private Entry(project: LoadedProject) =
+    let hash = project.GetHashCode()
+    member _.Project = project
+    override _.GetHashCode() = hash
+
+    interface IEquatable<Entry> with
+      member this.Equals(other) =
+        obj.ReferenceEquals(this, other)
+        || (not (isNull (box other)) && project = other.Project)
+
+    override this.Equals(other: obj) =
+      match other with
+      | :? Entry as entry -> (this :> IEquatable<Entry>).Equals entry
+      | _ -> false
+
+  let create (projects: amap<string<LocalPath>, LoadedProject>) =
+    projects
+    |> AMap.map' Entry
+    |> AMap.toASet
+    |> ASet.collect (fun (_, entry) ->
+      entry.Project.SourceFilesTagged
+      |> ASet.ofArray
+      |> ASet.map (fun file -> file, entry))
+    |> AMap.ofASet
+    |> AMap.map' (HashSet.toList >> List.map _.Project)
+
 /// The reality is a file can be in multiple projects
 /// This is extracted to make it easier to do some type of customized select in the future
 type IFindProject =
@@ -1546,19 +1576,10 @@ type AdaptiveState
       |> Async.Start)
     |> disposables.Add
 
-  let AMapReKeyMany f map = map |> AMap.toASet |> ASet.collect f |> AMap.ofASet
-
   let sourceFileToProjectOptions =
     asyncAVal {
       let! loadedProjects = loadedProjects
-
-      let sourceFileToProjectOptions =
-        loadedProjects
-        |> AMapReKeyMany(fun (_, v) -> v.SourceFilesTagged |> ASet.ofArray |> ASet.map (fun source -> source, v))
-        |> AMap.map' HashSet.toList
-
-      return sourceFileToProjectOptions
-
+      return SourceFileIndex.create loadedProjects
     }
 
   let cancelToken filePath version (cts: CancellationTokenSource) =
