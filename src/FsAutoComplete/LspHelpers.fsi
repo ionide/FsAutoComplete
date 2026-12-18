@@ -360,6 +360,8 @@ type FSharpConfigDto =
     SimplifyNameAnalyzerExclusions: string array option
     UnnecessaryParenthesesAnalyzer: bool option
     UnnecessaryParenthesesAnalyzerExclusions: string array option
+    /// Report the code that conditional compilation (#if) switches off as unnecessary (FSAC0005). On by default.
+    InactiveCodeAnalyzer: bool option
     ResolveNamespaces: bool option
     EnableReferenceCodeLens: bool option
     EnableAnalyzers: bool option
@@ -468,6 +470,7 @@ type FSharpConfig =
     SimplifyNameAnalyzerExclusions: System.Text.RegularExpressions.Regex array
     UnnecessaryParenthesesAnalyzer: bool
     UnnecessaryParenthesesAnalyzerExclusions: System.Text.RegularExpressions.Regex array
+    InactiveCodeAnalyzer: bool
     ResolveNamespaces: bool
     EnableReferenceCodeLens: bool
     EnableAnalyzers: bool

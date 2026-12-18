@@ -832,6 +832,7 @@ type FSharpConfigDto =
     SimplifyNameAnalyzerExclusions: string array option
     UnnecessaryParenthesesAnalyzer: bool option
     UnnecessaryParenthesesAnalyzerExclusions: string array option
+    InactiveCodeAnalyzer: bool option
     ResolveNamespaces: bool option
     EnableReferenceCodeLens: bool option
     EnableAnalyzers: bool option
@@ -994,6 +995,7 @@ type FSharpConfig =
     SimplifyNameAnalyzerExclusions: Regex array
     UnnecessaryParenthesesAnalyzer: bool
     UnnecessaryParenthesesAnalyzerExclusions: Regex array
+    InactiveCodeAnalyzer: bool
     ResolveNamespaces: bool
     EnableReferenceCodeLens: bool
     EnableAnalyzers: bool
@@ -1053,6 +1055,7 @@ type FSharpConfig =
       SimplifyNameAnalyzerExclusions = [||]
       UnnecessaryParenthesesAnalyzer = true
       UnnecessaryParenthesesAnalyzerExclusions = [||]
+      InactiveCodeAnalyzer = true
       ResolveNamespaces = false
       EnableReferenceCodeLens = false
       EnableAnalyzers = false
@@ -1112,6 +1115,7 @@ type FSharpConfig =
       UnnecessaryParenthesesAnalyzerExclusions =
         defaultArg dto.UnnecessaryParenthesesAnalyzerExclusions [||]
         |> Array.choose tryCreateRegex
+      InactiveCodeAnalyzer = defaultArg dto.InactiveCodeAnalyzer true
       ResolveNamespaces = defaultArg dto.ResolveNamespaces false
       EnableReferenceCodeLens = defaultArg dto.EnableReferenceCodeLens false
       EnableAnalyzers = defaultArg dto.EnableAnalyzers false
@@ -1235,6 +1239,7 @@ type FSharpConfig =
           (dto.UnnecessaryParenthesesAnalyzerExclusions
            |> Option.map (Array.choose tryCreateRegex))
           x.UnnecessaryParenthesesAnalyzerExclusions
+      InactiveCodeAnalyzer = defaultArg dto.InactiveCodeAnalyzer x.InactiveCodeAnalyzer
       ResolveNamespaces = defaultArg dto.ResolveNamespaces x.ResolveNamespaces
       EnableReferenceCodeLens = defaultArg dto.EnableReferenceCodeLens x.EnableReferenceCodeLens
       EnableAnalyzers = defaultArg dto.EnableAnalyzers x.EnableAnalyzers

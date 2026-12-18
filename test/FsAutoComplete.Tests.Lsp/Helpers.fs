@@ -359,6 +359,7 @@ let defaultConfigDto: FSharpConfigDto =
     SimplifyNameAnalyzerExclusions = None
     UnnecessaryParenthesesAnalyzer = None
     UnnecessaryParenthesesAnalyzerExclusions = None
+    InactiveCodeAnalyzer = None
     ResolveNamespaces = None
     EnableReferenceCodeLens = None
     EnableAnalyzers = None
