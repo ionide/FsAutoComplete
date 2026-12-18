@@ -626,20 +626,26 @@ type AdaptiveState
           use! _l = analyzersLocker.LockAsync(ct)
           batch.CancellationToken.ThrowIfCancellationRequested()
           use _running = analyzerProgressReporter.Begin($"Inactive code - {fileName}")
-          let parsingOptions = (checker |> AVal.force).GetParsingOptions compilerOptions
 
-          // The parsing options come from the compiler arguments, read for editing: their defines already hold the
-          // project's symbols, COMPILED and EDITING. A script is checked with INTERACTIVE instead of COMPILED.
-          let defines =
-            if Utils.isAScript filePathUntag then
-              "INTERACTIVE"
-              :: (parsingOptions.ConditionalDefines
-                  |> List.filter (fun define -> define <> "COMPILED"))
-            else
-              parsingOptions.ConditionalDefines
-
+          // Most files have no conditional directive, and the parse tree of the check tells: only the others are
+          // tokenized.
           let inactive =
-            InactiveCode.getInactiveRanges defines (Some parsingOptions.LangVersionText) filePathUntag source
+            if InactiveCode.hasConditionalDirectives tyRes.GetParseResults.ParseTree then
+              // Stops between lines when the check is superseded or the user cancels the analyzers.
+              use linked =
+                CancellationTokenSource.CreateLinkedTokenSource(ct, batch.CancellationToken)
+
+              let checker = checker |> AVal.force
+              let langVersion = (checker.GetParsingOptions compilerOptions).LangVersionText
+
+              InactiveCode.getInactiveRanges
+                (checker.GetCheckDefines compilerOptions)
+                (Some langVersion)
+                filePathUntag
+                source
+                linked.Token
+            else
+              [||]
 
           do! triggerNotificationAndWait (NotificationEvent.InactiveCode(filePath, inactive, file.Version)) ct
         with
@@ -737,7 +743,10 @@ type AdaptiveState
       [
         // if config.Linter then
         //   commands.Lint filePath |> Async .Ignore
-        if config.InactiveCodeAnalyzer then
+        if
+          config.InactiveCodeAnalyzer
+          && isNotExcluded config.InactiveCodeAnalyzerExclusions
+        then
           checkInactiveCode
         if config.UnusedOpensAnalyzer && isNotExcluded config.UnusedOpensAnalyzerExclusions then
           checkUnusedOpens

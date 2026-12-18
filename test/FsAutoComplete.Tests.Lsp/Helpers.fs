@@ -360,6 +360,7 @@ let defaultConfigDto: FSharpConfigDto =
     UnnecessaryParenthesesAnalyzer = None
     UnnecessaryParenthesesAnalyzerExclusions = None
     InactiveCodeAnalyzer = None
+    InactiveCodeAnalyzerExclusions = None
     ResolveNamespaces = None
     EnableReferenceCodeLens = None
     EnableAnalyzers = None

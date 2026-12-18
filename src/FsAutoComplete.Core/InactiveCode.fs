@@ -1,15 +1,23 @@
 namespace FsAutoComplete
 
+open System.Threading
+open FSharp.Compiler.Syntax
 open FSharp.Compiler.Text
 open FSharp.Compiler.Tokenization
 
 module InactiveCode =
+
+  let hasConditionalDirectives (parseTree: ParsedInput) =
+    match parseTree with
+    | ParsedInput.ImplFile file -> not file.Trivia.ConditionalDirectives.IsEmpty
+    | ParsedInput.SigFile file -> not file.Trivia.ConditionalDirectives.IsEmpty
 
   let getInactiveRanges
     (defines: string list)
     (langVersion: string option)
     (fileName: string)
     (source: ISourceText)
+    (cancellationToken: CancellationToken)
     : Range array =
     let tokenizer = FSharpSourceTokenizer(defines, Some fileName, langVersion)
     let ranges = ResizeArray<Range>()
@@ -25,6 +33,7 @@ module InactiveCode =
       | None -> ()
 
     for line in 0 .. source.GetLineCount() - 1 do
+      cancellationToken.ThrowIfCancellationRequested()
       let lineTokenizer = tokenizer.CreateLineTokenizer(source.GetLineString line)
       let mutable scanning = true
 

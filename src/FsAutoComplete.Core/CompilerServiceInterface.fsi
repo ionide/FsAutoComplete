@@ -63,6 +63,15 @@ type FSharpCompilerServiceChecker =
   /// <param name="options">The project or script, for its source files and compiler options.</param>
   member GetParsingOptions: options: CompilerProjectOption -> FSharpParsingOptions
 
+  /// <summary>Gets the conditional symbols the compiler defines when it checks a file of a project or script.</summary>
+  /// <remarks>
+  /// Both compilers add the project's own symbols, and INTERACTIVE for a project with script resolution rules or COMPILED
+  /// for any other (a script that a project compiles gets COMPILED). Only the background compiler adds EDITING: the
+  /// transparent compiler parses with the project's configuration alone.
+  /// </remarks>
+  /// <param name="options">The project or script.</param>
+  member GetCheckDefines: options: CompilerProjectOption -> string list
+
   /// <summary>Parses a source code file with the parsing options of its project. Returns an AST that can be traversed for various features.</summary>
   /// <remarks>Unlike a parse with a project snapshot, this does not import the references or check the referenced projects.</remarks>
   /// <param name="filePath">The path for the file. The file name is used as a module name for implicit top level modules (e.g. in scripts).</param>

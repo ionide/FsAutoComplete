@@ -345,7 +345,7 @@ let lspTests toolsPath =
                   servers InlayHintTests.tests
                   servers DependentFileChecking.tests
                   servers UnusedDeclarationsTests.tests
-                  servers InactiveCodeTests.tests
+                  servers (InactiveCodeTests.tests useTransparentCompiler)
                   servers EmptyFileTests.tests
                   servers CallHierarchy.tests
                   servers diagnosticsTest

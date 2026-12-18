@@ -111,7 +111,7 @@ Custom endpoints use the `PlainNotification` type for message bodies, serialized
 * `FSharp.InterfaceStubGenerationMethodBody` - defines the dummy body used by the interface-stub generator. Recommended default: `"failwith \"Not Implemented\""`.
 * `FSharp.UnusedOpensAnalyzer` - enables unused `open` detection. Recommended default: `true`.
 * `FSharp.UnusedDeclarationsAnalyzer` - enables unused-symbol detection. Recommended default: `true`.
-* `FSharp.InactiveCodeAnalyzer` - reports the code that conditional compilation (`#if`, `#elif`, `#else`) switches off as a hint diagnostic (`FSAC0005`) tagged `Unnecessary`, so editors can draw it faded. Recommended default: `true`.
+* `FSharp.InactiveCodeAnalyzer` - reports the code that conditional compilation (`#if`, `#elif`, `#else`) switches off as a hint diagnostic (`FSAC0005`) tagged `Unnecessary`, so editors can draw it faded. Recommended default: `true`. `FSharp.InactiveCodeAnalyzerExclusions` lists regular expressions for the paths of the files to skip.
 * `FSharp.UseSdkScripts` - enables .NET Core SDKs for script file type-checking and evaluation; otherwise .NET Framework reference lists are used. Recommended default: `true`.
 * `FSharp.SimplifyNameAnalyzer` - enables the simplify-name analyzer and removes redundant-qualifier quick fix. Recommended default: `false`.
 * `FSharp.ResolveNamespaces` - enables the resolve-namespace quick fix (adds `open` when a symbol is from an unopened module/namespace). Recommended default: `true`.
