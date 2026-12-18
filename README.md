@@ -70,7 +70,7 @@ Please note that this project is released with a [Contributor Code of Conduct](h
 
 ## Copyright
 
-The library is available under [MIT license](https://github.com/ionide/FsAutoComplete/blob/master/LICENSE.md), which allows modification and redistribution for both commercial and non-commercial purposes.
+The library is available under [Apache License 2.0](https://github.com/ionide/FsAutoComplete/blob/main/LICENSE.md), which allows modification and redistribution for both commercial and non-commercial purposes.
 
 ## Imposter Syndrome Disclaimer
 
