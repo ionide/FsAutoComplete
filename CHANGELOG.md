@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.88.3] - 2026-12-17
+
+### Changed
+
+- [Reuse project hashes when indexing workspace source files](https://github.com/ionide/FsAutoComplete/pull/1574) - The index of source files to projects hashes each project once, instead of once per source file. In a workspace of 121 projects, building the index took 367 ms instead of 3,127 ms and allocated 641 MiB instead of 7,045 MiB. (thanks @1eyewonder!)
+
 ## [0.88.2] - 2026-12-16
 
 ### Fixed
