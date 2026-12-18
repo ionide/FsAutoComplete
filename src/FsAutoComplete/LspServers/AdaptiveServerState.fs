@@ -580,6 +580,13 @@ type AdaptiveState
 
     new SemaphoreSlim(maxConcurrency, maxConcurrency)
 
+  // The names the analyzers publish their diagnostics under.
+  let unusedOpensKind = "F# Unused opens"
+  let unusedDeclarationsKind = "F# Unused declarations"
+  let simplifyNamesKind = "F# simplify names"
+  let unnecessaryParenthesesKind = "F# unnecessary parentheses"
+  let externalAnalyzersKind = "F# Analyzers"
+
   let builtInCompilerAnalyzers config (file: VolatileFile) (tyRes: ParseAndCheckResults) =
     let filePath = file.FileName
     let filePathUntag = UMX.untag filePath
@@ -697,30 +704,46 @@ type AdaptiveState
     let inline isNotExcluded (exclusions: Regex array) =
       exclusions |> Array.exists (fun r -> r.IsMatch filePathUntag) |> not
 
+    // Whether each analyzer applies to the file, the name it publishes under, and the analyzer.
     let analyzers =
       [
         // if config.Linter then
         //   commands.Lint filePath |> Async .Ignore
-        if config.UnusedOpensAnalyzer && isNotExcluded config.UnusedOpensAnalyzerExclusions then
-          checkUnusedOpens
-        if
-          config.UnusedDeclarationsAnalyzer
-          && isNotExcluded config.UnusedDeclarationsAnalyzerExclusions
-        then
-          checkUnusedDeclarations
-        if
-          config.SimplifyNameAnalyzer
-          && isNotExcluded config.SimplifyNameAnalyzerExclusions
-        then
-          checkSimplifiedNames
-        if
-          config.UnnecessaryParenthesesAnalyzer
-          && isNotExcluded config.UnnecessaryParenthesesAnalyzerExclusions
-        then
-          checkUnnecessaryParentheses
+        config.UnusedOpensAnalyzer && isNotExcluded config.UnusedOpensAnalyzerExclusions,
+        unusedOpensKind,
+        checkUnusedOpens
+
+        config.UnusedDeclarationsAnalyzer
+        && isNotExcluded config.UnusedDeclarationsAnalyzerExclusions,
+        unusedDeclarationsKind,
+        checkUnusedDeclarations
+
+        config.SimplifyNameAnalyzer
+        && isNotExcluded config.SimplifyNameAnalyzerExclusions,
+        simplifyNamesKind,
+        checkSimplifiedNames
+
+        config.UnnecessaryParenthesesAnalyzer
+        && isNotExcluded config.UnnecessaryParenthesesAnalyzerExclusions,
+        unnecessaryParenthesesKind,
+        checkUnnecessaryParentheses
       ]
 
+    // No analyzer runs for an empty file.
+    let running, idle =
+      analyzers
+      |> List.partition (fun (applies, _, _) -> applies && source.Length > 0)
+
     async {
+      // An analyzer that does not run for this version (turned off, the file excluded or empty) may have reported for
+      // an earlier one, and nothing else would take that back.
+      let uri = Path.LocalPathToUri filePath
+
+      for (_, kind, _) in idle do
+        do! diagnosticCollections.ClearForAndWait(uri, kind, file.Version)
+
+      let analyzers = running |> List.map (fun (_, _, check) -> check)
+
       // The analyzers run one at a time behind analyzersLocker. One batch keeps them in one progress report,
       // and a cancel of that report stops the analyzers that did not run yet.
       use batch = analyzerProgressReporter.BeginBatch(analyzers.Length)
@@ -868,7 +891,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# Unused opens", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, unusedOpensKind, version, diags)
 
           | NotificationEvent.UnusedDeclarations(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -888,7 +911,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# Unused declarations", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, unusedDeclarationsKind, version, diags)
 
           | NotificationEvent.SimplifyNames(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -914,7 +937,7 @@ type AdaptiveState
                       CodeDescription = None
                     })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# simplify names", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, simplifyNamesKind, version, diags)
 
           | NotificationEvent.UnnecessaryParentheses(file, ranges, version) ->
             let uri = Path.LocalPathToUri file
@@ -934,7 +957,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# unnecessary parentheses", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, unnecessaryParenthesesKind, version, diags)
 
           // | NotificationEvent.Lint (file, warnings) ->
           //     let uri = Path.LocalPathToUri file
@@ -983,7 +1006,7 @@ type AdaptiveState
             let uri = Path.LocalPathToUri file
 
             match messages with
-            | [||] -> do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, [||])
+            | [||] -> do! diagnosticCollections.SetForAndWait(uri, externalAnalyzersKind, version, [||])
             | messages ->
               let diags =
                 messages
@@ -1022,7 +1045,7 @@ type AdaptiveState
                     Data = fixes
                   })
 
-              do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, diags)
+              do! diagnosticCollections.SetForAndWait(uri, externalAnalyzersKind, version, diags)
           | NotificationEvent.TestDetected(file, tests) ->
             let rec map
               (r: TestAdapter.TestAdapterEntry<FSharp.Compiler.Text.range>)
@@ -1519,10 +1542,12 @@ type AdaptiveState
       async {
         // An exception that escapes Async.Start ends the process.
         try
-          if checkedFile.VolatileFile.Source.Length > 0 then
-            let config = config |> AVal.force
+          let config = config |> AVal.force
+          // Runs for an empty file too: it takes back what the analyzers reported before the file was emptied.
+          do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
+
+          if checkedFile.VolatileFile.Source.Length > 0 && config.EnableAnalyzers then
             let analyzerPaths = analyzerPaths |> AVal.force
-            do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
 
             do!
               runAnalyzers
@@ -1532,6 +1557,13 @@ type AdaptiveState
                 checkedFile.VolatileFile
                 checkedFile.Options
                 checkedFile.CompilerOptions
+          else
+            do!
+              diagnosticCollections.ClearForAndWait(
+                checkedFile.VolatileFile.FileName |> Path.LocalPathToUri,
+                externalAnalyzersKind,
+                checkedFile.VolatileFile.Version
+              )
 
           do!
             lspClient.NotifyDocumentAnalyzed
