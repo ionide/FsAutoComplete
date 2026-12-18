@@ -81,6 +81,8 @@ type NotificationEvent =
   | Workspace of ProjectSystem.ProjectResponse
   | AnalyzerMessage of messages: FSharp.Analyzers.SDK.Message[] * file: string<LocalPath> * version: int
   | UnusedOpens of file: string<LocalPath> * opens: Range[] * version: int
+  /// The ranges that conditional compilation (#if) switches off.
+  | InactiveCode of file: string<LocalPath> * ranges: Range[] * version: int
   // | Lint of file: string<LocalPath> * warningsWithCodes: Lint.EnrichedLintWarning list
   | UnusedDeclarations of file: string<LocalPath> * decls: range[] * version: int
   | SimplifyNames of file: string<LocalPath> * names: SimplifyNames.SimplifiableRange[] * version: int

@@ -580,7 +580,12 @@ type AdaptiveState
 
     new SemaphoreSlim(maxConcurrency, maxConcurrency)
 
-  let builtInCompilerAnalyzers config (file: VolatileFile) (tyRes: ParseAndCheckResults) =
+  let builtInCompilerAnalyzers
+    config
+    (compilerOptions: CompilerProjectOption)
+    (file: VolatileFile)
+    (tyRes: ParseAndCheckResults)
+    =
     let filePath = file.FileName
     let filePathUntag = UMX.untag filePath
     let source = file.Source
@@ -609,6 +614,43 @@ type AdaptiveState
         with
         | :? OperationCanceledException -> logger.debug (Log.setMessage "checkUnusedOpens cancelled")
         | e -> logger.error (Log.setMessage "checkUnusedOpens failed" >> Log.addExn e)
+      }
+
+    // The lexer alone decides what #if switches off, with the defines the file is checked with, so this needs no
+    // check results; it runs with the analyzers to report once per check, like them.
+    let checkInactiveCode (batch: SharedProgressBatch) =
+      asyncEx {
+        try
+          let! ct = Async.CancellationToken
+          use _operation = batch.Begin()
+          use! _l = analyzersLocker.LockAsync(ct)
+          batch.CancellationToken.ThrowIfCancellationRequested()
+          use _running = analyzerProgressReporter.Begin($"Inactive code - {fileName}")
+
+          // Most files have no conditional directive, and the parse tree of the check tells: only the others are
+          // tokenized.
+          let inactive =
+            if InactiveCode.hasConditionalDirectives tyRes.GetParseResults.ParseTree then
+              // Stops between lines when the check is superseded or the user cancels the analyzers.
+              use linked =
+                CancellationTokenSource.CreateLinkedTokenSource(ct, batch.CancellationToken)
+
+              let checker = checker |> AVal.force
+              let langVersion = (checker.GetParsingOptions compilerOptions).LangVersionText
+
+              InactiveCode.getInactiveRanges
+                (checker.GetCheckDefines compilerOptions)
+                (Some langVersion)
+                filePathUntag
+                source
+                linked.Token
+            else
+              [||]
+
+          do! triggerNotificationAndWait (NotificationEvent.InactiveCode(filePath, inactive, file.Version)) ct
+        with
+        | :? OperationCanceledException -> logger.debug (Log.setMessage "checkInactiveCode cancelled")
+        | e -> logger.error (Log.setMessage "checkInactiveCode failed" >> Log.addExn e)
       }
 
     let checkUnusedDeclarations (batch: SharedProgressBatch) =
@@ -701,6 +743,11 @@ type AdaptiveState
       [
         // if config.Linter then
         //   commands.Lint filePath |> Async .Ignore
+        if
+          config.InactiveCodeAnalyzer
+          && isNotExcluded config.InactiveCodeAnalyzerExclusions
+        then
+          checkInactiveCode
         if config.UnusedOpensAnalyzer && isNotExcluded config.UnusedOpensAnalyzerExclusions then
           checkUnusedOpens
         if
@@ -869,6 +916,26 @@ type AdaptiveState
                 })
 
             do! diagnosticCollections.SetForAndWait(uri, "F# Unused opens", version, diags)
+
+          | NotificationEvent.InactiveCode(file, ranges, version) ->
+            let uri = Path.LocalPathToUri file
+
+            let diags =
+              ranges
+              |> Array.map (fun range ->
+                {
+                  Range = fcsRangeToLsp range
+                  Code = Some(U2.C2 "FSAC0005")
+                  Severity = Some DiagnosticSeverity.Hint
+                  Source = Some "FSAC"
+                  Message = "This code is inactive: conditional compilation (#if) excludes it"
+                  RelatedInformation = None
+                  Tags = Some [| DiagnosticTag.Unnecessary |]
+                  Data = None
+                  CodeDescription = None
+                })
+
+            do! diagnosticCollections.SetForAndWait(uri, "F# Inactive code", version, diags)
 
           | NotificationEvent.UnusedDeclarations(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -1522,7 +1589,13 @@ type AdaptiveState
           if checkedFile.VolatileFile.Source.Length > 0 then
             let config = config |> AVal.force
             let analyzerPaths = analyzerPaths |> AVal.force
-            do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
+
+            do!
+              builtInCompilerAnalyzers
+                config
+                checkedFile.CompilerOptions
+                checkedFile.VolatileFile
+                checkedFile.ParseAndCheckResults
 
             do!
               runAnalyzers

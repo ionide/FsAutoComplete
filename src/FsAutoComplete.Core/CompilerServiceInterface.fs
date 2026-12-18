@@ -128,6 +128,10 @@ type FSharpCompilerServiceChecker
   let parsingOptionsCache =
     System.Runtime.CompilerServices.ConditionalWeakTable<obj, FSharpParsingOptions>()
 
+  // The defines a file is checked with only depend on the project too.
+  let checkDefinesCache =
+    System.Runtime.CompilerServices.ConditionalWeakTable<obj, string list>()
+
   /// the root path to the dotnet sdk installations, eg /usr/local/share/dotnet
   let mutable sdkRoot: DirectoryInfo option = None
   let mutable sdkFsharpCore: FileInfo option = None
@@ -468,6 +472,33 @@ type FSharpCompilerServiceChecker
           )
 
         parsingOptions
+    )
+
+  /// <summary>Gets the conditional symbols the compiler defines when it checks a file of a project or script.</summary>
+  /// <remarks>
+  /// Both compilers add the project's own symbols, and INTERACTIVE for a project with script resolution rules or COMPILED
+  /// for any other (a script that a project compiles gets COMPILED). Only the background compiler adds EDITING: the
+  /// transparent compiler parses with the project's configuration alone.
+  /// </remarks>
+  /// <param name="options">The project or script.</param>
+  member _.GetCheckDefines(options: CompilerProjectOption) : string list =
+    let key, isInteractive, isEditing =
+      match options with
+      | CompilerProjectOption.BackgroundCompiler opts -> box opts, opts.UseScriptResolutionRules, true
+      | CompilerProjectOption.TransparentCompiler snap -> box snap, snap.UseScriptResolutionRules, false
+
+    checkDefinesCache.GetValue(
+      key,
+      fun _ ->
+        let parsingOptions, _ =
+          checker.GetParsingOptionsFromCommandLineArgs(
+            [],
+            options.OtherOptions,
+            isInteractive = isInteractive,
+            isEditing = isEditing
+          )
+
+        parsingOptions.ConditionalDefines
     )
 
   /// <summary>Parses a source code file with the parsing options of its project. Returns an AST that can be traversed for various features.</summary>

@@ -38,6 +38,8 @@
     <Compile Include="FCSPatches.fs" />
     <Compile Include="Lexer.fsi" />
     <Compile Include="Lexer.fs" />
+    <Compile Include="InactiveCode.fsi" />
+    <Compile Include="InactiveCode.fs" />
     <Compile Include="SignatureFormatter.fsi" />
     <Compile Include="SignatureFormatter.fs" />
     <Compile Include="TipFormatter.fsi" />

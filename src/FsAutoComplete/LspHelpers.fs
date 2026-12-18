@@ -832,6 +832,8 @@ type FSharpConfigDto =
     SimplifyNameAnalyzerExclusions: string array option
     UnnecessaryParenthesesAnalyzer: bool option
     UnnecessaryParenthesesAnalyzerExclusions: string array option
+    InactiveCodeAnalyzer: bool option
+    InactiveCodeAnalyzerExclusions: string array option
     ResolveNamespaces: bool option
     EnableReferenceCodeLens: bool option
     EnableAnalyzers: bool option
@@ -994,6 +996,8 @@ type FSharpConfig =
     SimplifyNameAnalyzerExclusions: Regex array
     UnnecessaryParenthesesAnalyzer: bool
     UnnecessaryParenthesesAnalyzerExclusions: Regex array
+    InactiveCodeAnalyzer: bool
+    InactiveCodeAnalyzerExclusions: Regex array
     ResolveNamespaces: bool
     EnableReferenceCodeLens: bool
     EnableAnalyzers: bool
@@ -1053,6 +1057,8 @@ type FSharpConfig =
       SimplifyNameAnalyzerExclusions = [||]
       UnnecessaryParenthesesAnalyzer = true
       UnnecessaryParenthesesAnalyzerExclusions = [||]
+      InactiveCodeAnalyzer = true
+      InactiveCodeAnalyzerExclusions = [||]
       ResolveNamespaces = false
       EnableReferenceCodeLens = false
       EnableAnalyzers = false
@@ -1111,6 +1117,10 @@ type FSharpConfig =
       UnnecessaryParenthesesAnalyzer = defaultArg dto.UnnecessaryParenthesesAnalyzer true
       UnnecessaryParenthesesAnalyzerExclusions =
         defaultArg dto.UnnecessaryParenthesesAnalyzerExclusions [||]
+        |> Array.choose tryCreateRegex
+      InactiveCodeAnalyzer = defaultArg dto.InactiveCodeAnalyzer true
+      InactiveCodeAnalyzerExclusions =
+        defaultArg dto.InactiveCodeAnalyzerExclusions [||]
         |> Array.choose tryCreateRegex
       ResolveNamespaces = defaultArg dto.ResolveNamespaces false
       EnableReferenceCodeLens = defaultArg dto.EnableReferenceCodeLens false
@@ -1235,6 +1245,11 @@ type FSharpConfig =
           (dto.UnnecessaryParenthesesAnalyzerExclusions
            |> Option.map (Array.choose tryCreateRegex))
           x.UnnecessaryParenthesesAnalyzerExclusions
+      InactiveCodeAnalyzer = defaultArg dto.InactiveCodeAnalyzer x.InactiveCodeAnalyzer
+      InactiveCodeAnalyzerExclusions =
+        defaultArg
+          (dto.InactiveCodeAnalyzerExclusions |> Option.map (Array.choose tryCreateRegex))
+          x.InactiveCodeAnalyzerExclusions
       ResolveNamespaces = defaultArg dto.ResolveNamespaces x.ResolveNamespaces
       EnableReferenceCodeLens = defaultArg dto.EnableReferenceCodeLens x.EnableReferenceCodeLens
       EnableAnalyzers = defaultArg dto.EnableAnalyzers x.EnableAnalyzers
