@@ -580,8 +580,28 @@ type AdaptiveState
 
     new SemaphoreSlim(maxConcurrency, maxConcurrency)
 
-  let builtInCompilerAnalyzers config (file: VolatileFile) (tyRes: ParseAndCheckResults) =
+  // The names the analyzers publish their diagnostics under.
+  let unusedOpensKind = "F# Unused opens"
+  let unusedDeclarationsKind = "F# Unused declarations"
+  let simplifyNamesKind = "F# simplify names"
+  let unnecessaryParenthesesKind = "F# unnecessary parentheses"
+  let externalAnalyzersKind = "F# Analyzers"
+
+  let analysisBatches = AnalysisBatches()
+
+  // The external analyzers run outside analyzersLocker, and publish or clear behind this lock.
+  let externalAnalyzersPublishLocker = new SemaphoreSlim(1, 1)
+
+  /// `isSuperseded` tells whether a later analysis batch replaced this one.
+  let builtInCompilerAnalyzers config (isSuperseded: unit -> bool) (file: VolatileFile) (tyRes: ParseAndCheckResults) =
     let filePath = file.FileName
+
+    // Checked while holding analyzersLocker: an analyzer of this batch publishes before it lets go of the lock, so a
+    // later batch, which clears behind the same lock, always comes after it.
+    let throwIfSuperseded () =
+      if isSuperseded () then
+        raise (OperationCanceledException())
+
     let filePathUntag = UMX.untag filePath
     let source = file.Source
     let fileName = Path.GetFileName filePathUntag
@@ -596,6 +616,7 @@ type AdaptiveState
           use _operation = batch.Begin()
           use! _l = analyzersLocker.LockAsync(ct)
           batch.CancellationToken.ThrowIfCancellationRequested()
+          throwIfSuperseded ()
           use _running = analyzerProgressReporter.Begin($"Unused opens - {fileName}")
 
           let! unused =
@@ -618,6 +639,7 @@ type AdaptiveState
           use _operation = batch.Begin()
           use! _l = analyzersLocker.LockAsync(ct)
           batch.CancellationToken.ThrowIfCancellationRequested()
+          throwIfSuperseded ()
           use _running = analyzerProgressReporter.Begin($"Unused declarations - {fileName}")
 
           let isScript = Utils.isAScript (filePathUntag)
@@ -641,6 +663,7 @@ type AdaptiveState
           use _operation = batch.Begin()
           use! _l = analyzersLocker.LockAsync(ct)
           batch.CancellationToken.ThrowIfCancellationRequested()
+          throwIfSuperseded ()
           use _running = analyzerProgressReporter.Begin($"Simplify names - {fileName}")
 
           let! simplified =
@@ -661,6 +684,7 @@ type AdaptiveState
           use _operation = batch.Begin()
           use! _l = analyzersLocker.LockAsync(ct)
           batch.CancellationToken.ThrowIfCancellationRequested()
+          throwIfSuperseded ()
           use _running = analyzerProgressReporter.Begin($"Unnecessary parens - {fileName}")
 
           let unnecessaryParentheses =
@@ -697,30 +721,65 @@ type AdaptiveState
     let inline isNotExcluded (exclusions: Regex array) =
       exclusions |> Array.exists (fun r -> r.IsMatch filePathUntag) |> not
 
+    // Whether each analyzer applies to the file, the name it publishes under, and the analyzer.
     let analyzers =
       [
         // if config.Linter then
         //   commands.Lint filePath |> Async .Ignore
-        if config.UnusedOpensAnalyzer && isNotExcluded config.UnusedOpensAnalyzerExclusions then
-          checkUnusedOpens
-        if
-          config.UnusedDeclarationsAnalyzer
-          && isNotExcluded config.UnusedDeclarationsAnalyzerExclusions
-        then
-          checkUnusedDeclarations
-        if
-          config.SimplifyNameAnalyzer
-          && isNotExcluded config.SimplifyNameAnalyzerExclusions
-        then
-          checkSimplifiedNames
-        if
-          config.UnnecessaryParenthesesAnalyzer
-          && isNotExcluded config.UnnecessaryParenthesesAnalyzerExclusions
-        then
-          checkUnnecessaryParentheses
+        config.UnusedOpensAnalyzer && isNotExcluded config.UnusedOpensAnalyzerExclusions,
+        unusedOpensKind,
+        checkUnusedOpens
+
+        config.UnusedDeclarationsAnalyzer
+        && isNotExcluded config.UnusedDeclarationsAnalyzerExclusions,
+        unusedDeclarationsKind,
+        checkUnusedDeclarations
+
+        config.SimplifyNameAnalyzer
+        && isNotExcluded config.SimplifyNameAnalyzerExclusions,
+        simplifyNamesKind,
+        checkSimplifiedNames
+
+        config.UnnecessaryParenthesesAnalyzer
+        && isNotExcluded config.UnnecessaryParenthesesAnalyzerExclusions,
+        unnecessaryParenthesesKind,
+        checkUnnecessaryParentheses
       ]
 
+    // No analyzer runs for an empty file.
+    let running, idle =
+      analyzers
+      |> List.partition (fun (applies, _, _) -> applies && source.Length > 0)
+
     async {
+      // An analyzer that does not run for this version (turned off, the file excluded or empty) may have reported for
+      // an earlier one, and nothing else would take that back.
+      let uri = Path.LocalPathToUri filePath
+
+      do!
+        idle
+        |> List.map (fun (_, kind, _) ->
+          kind,
+          asyncEx {
+            let! ct = Async.CancellationToken
+            use! _l = analyzersLocker.LockAsync(ct)
+            throwIfSuperseded ()
+            do! diagnosticCollections.ClearForAndWait(uri, kind, file.Version)
+          })
+        // One failure must not stop the other analyzers or fsharp/documentAnalyzed.
+        |> AnalyzerClears.runEach (fun kind e ->
+          match e with
+          | :? OperationCanceledException ->
+            logger.debug (Log.setMessage "Clearing {kind} cancelled" >> Log.addContext "kind" kind)
+          | e ->
+            logger.error (
+              Log.setMessage "Clearing {kind} failed"
+              >> Log.addContext "kind" kind
+              >> Log.addExn e
+            ))
+
+      let analyzers = running |> List.map (fun (_, _, check) -> check)
+
       // The analyzers run one at a time behind analyzersLocker. One batch keeps them in one progress report,
       // and a cancel of that report stops the analyzers that did not run yet.
       use batch = analyzerProgressReporter.BeginBatch(analyzers.Length)
@@ -738,6 +797,7 @@ type AdaptiveState
     | _ -> ValueNone
 
   let runAnalyzers
+    (isSuperseded: unit -> bool)
     (config: FSharpConfig)
     (analyzerPaths: string array)
     (parseAndCheck: ParseAndCheckResults)
@@ -804,6 +864,12 @@ type AdaptiveState
               |> Async.withCancellation progress.CancellationToken
 
             let! ct = Async.CancellationToken
+            // As the built-in analyzers do behind analyzersLocker: a later batch publishes or clears after this one.
+            use! _l = externalAnalyzersPublishLocker.LockAsync(ct)
+
+            if isSuperseded () then
+              raise (OperationCanceledException())
+
             do! triggerNotificationAndWait (NotificationEvent.AnalyzerMessage(res, file, volatileFile.Version)) ct
 
             Loggers.analyzers.info (Log.setMessageI $"end analysis of {file:file}")
@@ -868,7 +934,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# Unused opens", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, unusedOpensKind, version, diags)
 
           | NotificationEvent.UnusedDeclarations(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -888,7 +954,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# Unused declarations", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, unusedDeclarationsKind, version, diags)
 
           | NotificationEvent.SimplifyNames(file, decls, version) ->
             let uri = Path.LocalPathToUri file
@@ -914,7 +980,7 @@ type AdaptiveState
                       CodeDescription = None
                     })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# simplify names", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, simplifyNamesKind, version, diags)
 
           | NotificationEvent.UnnecessaryParentheses(file, ranges, version) ->
             let uri = Path.LocalPathToUri file
@@ -934,7 +1000,7 @@ type AdaptiveState
                   CodeDescription = None
                 })
 
-            do! diagnosticCollections.SetForAndWait(uri, "F# unnecessary parentheses", version, diags)
+            do! diagnosticCollections.SetForAndWait(uri, unnecessaryParenthesesKind, version, diags)
 
           // | NotificationEvent.Lint (file, warnings) ->
           //     let uri = Path.LocalPathToUri file
@@ -983,7 +1049,7 @@ type AdaptiveState
             let uri = Path.LocalPathToUri file
 
             match messages with
-            | [||] -> do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, [||])
+            | [||] -> do! diagnosticCollections.SetForAndWait(uri, externalAnalyzersKind, version, [||])
             | messages ->
               let diags =
                 messages
@@ -1022,7 +1088,7 @@ type AdaptiveState
                     Data = fixes
                   })
 
-              do! diagnosticCollections.SetForAndWait(uri, "F# Analyzers", version, diags)
+              do! diagnosticCollections.SetForAndWait(uri, externalAnalyzersKind, version, diags)
           | NotificationEvent.TestDetected(file, tests) ->
             let rec map
               (r: TestAdapter.TestAdapterEntry<FSharp.Compiler.Text.range>)
@@ -1519,19 +1585,44 @@ type AdaptiveState
       async {
         // An exception that escapes Async.Start ends the process.
         try
-          if checkedFile.VolatileFile.Source.Length > 0 then
-            let config = config |> AVal.force
+          let config = config |> AVal.force
+          let file = checkedFile.VolatileFile
+          let batch = analysisBatches.Start(file.FileName, file.Version)
+          let isSuperseded () = analysisBatches.IsSuperseded(file.FileName, file.Version, batch)
+          // Runs for an empty file too: it takes back what the analyzers reported before the file was emptied.
+          do! builtInCompilerAnalyzers config isSuperseded file checkedFile.ParseAndCheckResults
+
+          if checkedFile.VolatileFile.Source.Length > 0 && config.EnableAnalyzers then
             let analyzerPaths = analyzerPaths |> AVal.force
-            do! builtInCompilerAnalyzers config checkedFile.VolatileFile checkedFile.ParseAndCheckResults
 
             do!
               runAnalyzers
+                isSuperseded
                 config
                 analyzerPaths
                 checkedFile.ParseAndCheckResults
                 checkedFile.VolatileFile
                 checkedFile.Options
                 checkedFile.CompilerOptions
+          else
+            try
+              do!
+                asyncEx {
+                  let! ct = Async.CancellationToken
+                  use! _l = externalAnalyzersPublishLocker.LockAsync(ct)
+
+                  if not (isSuperseded ()) then
+                    do!
+                      diagnosticCollections.ClearForAndWait(
+                        Path.LocalPathToUri file.FileName,
+                        externalAnalyzersKind,
+                        file.Version
+                      )
+                }
+            with
+            | :? OperationCanceledException -> ()
+            // fsharp/documentAnalyzed is still sent.
+            | e -> logger.error (Log.setMessage "Clearing the external analyzers failed" >> Log.addExn e)
 
           do!
             lspClient.NotifyDocumentAnalyzed
@@ -2762,6 +2853,7 @@ type AdaptiveState
         )
 
         diagnosticCollections.ClearFor(uri)
+        analysisBatches.Forget filePath
       else
         logger.info (
           Log.setMessage "File {file} exists inside workspace so diagnostics will not be cleared"
@@ -2908,6 +3000,9 @@ type AdaptiveState
         // We want to try to use the file system's DateTime if available
         let file = VolatileFile.Create(sourceTextFactory.Create(filePath, text), version)
 
+        // A workspace file keeps its diagnostics when closed; the versions they were reported for belong to the
+        // closed document.
+        diagnosticCollections.ReopenFor(Path.LocalPathToUri filePath)
         updateOpenFiles file
 
         do!

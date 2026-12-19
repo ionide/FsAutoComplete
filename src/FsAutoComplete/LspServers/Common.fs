@@ -97,7 +97,11 @@ module AcknowledgedNotification =
 
 type DiagnosticMessage =
   | Add of source: string * Version * diags: Diagnostic[] * completion: TaskCompletionSource<unit> option
-  | Clear of source: string * completion: TaskCompletionSource<unit> option
+  /// Without a version, forgets the source. With one, empties what the source reported up to that version, and tells
+  /// the client only when there was something.
+  | Clear of source: string * version: Version option * completion: TaskCompletionSource<unit> option
+  /// The document was opened again. Its versions start over, so the versions recorded so far reject nothing.
+  | Reopened
 
 /// a type that handles bookkeeping for sending file diagnostics.  It will debounce calls and handle sending diagnostics via the configured function when safe
 type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnostic[] -> Async<unit>) =
@@ -135,7 +139,8 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
               let completion =
                 match message with
                 | Add(_, _, _, completion)
-                | Clear(_, completion) -> completion
+                | Clear(_, _, completion) -> completion
+                | Reopened -> None
 
               try
                 let! newState =
@@ -148,10 +153,21 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
                         let newState = state |> Map.add source (version, diags)
                         do! send uri newState
                         return newState
-                    | Clear(source, _) ->
+                    | Clear(source, None, _) ->
                       let newState = state |> Map.remove source
                       do! send uri newState
                       return newState
+                    | Clear(source, Some version, _) ->
+                      match Map.tryFind source state with
+                      | Some(oldVersion, _) when oldVersion > version -> return state
+                      | Some(_, diags) when diags.Length > 0 ->
+                        let newState = state |> Map.add source (version, [||])
+                        do! send uri newState
+                        return newState
+                      // Nothing is shown for the source: send nothing, and record the version, so that a late
+                      // result for an older one is dropped. Reopened resets it for a document opened again.
+                      | _ -> return state |> Map.add source (version, [||])
+                    | Reopened -> return state |> Map.map (fun _ (_, diags) -> (0, diags))
                   }
 
                 completion |> Option.iter (fun value -> value.TrySetResult() |> ignore)
@@ -231,7 +247,36 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
   member x.ClearFor(fileUri: DocumentUri, kind: string) =
     if x.ClientSupportsDiagnostics then
       let mailbox, _ = getOrAddAgent fileUri
-      mailbox.Post(Clear(kind, None))
+      mailbox.Post(Clear(kind, None, None))
+
+  /// Empties what `kind` reported for the file up to `version`, as SetForAndWait with no diagnostics does, but tells
+  /// the client only when `kind` had reported some. For a source that does not run for this version of the file.
+  member x.ClearForAndWait(fileUri: DocumentUri, kind: string, version: Version) =
+    async {
+      if x.ClientSupportsDiagnostics then
+        let completion =
+          TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+        let mailbox, cts = getOrAddAgent fileUri
+
+        use _registration =
+          cts.Token.Register(fun () -> completion.TrySetCanceled(cts.Token) |> ignore)
+
+        mailbox.Post(Clear(kind, Some version, Some completion))
+
+        try
+          do! completion.Task |> Async.AwaitTask
+        with :? AggregateException as aggregate when aggregate.InnerExceptions.Count = 1 ->
+          return raise aggregate.InnerException
+    }
+
+  /// The document was opened again and its versions start over: keeps what is shown, and forgets the versions, so
+  /// that they do not reject the reopened document's results.
+  member x.ReopenFor(fileUri: DocumentUri) =
+    if x.ClientSupportsDiagnostics then
+      match agents.TryGetValue fileUri with
+      | true, (mailbox, _) -> mailbox.Post Reopened
+      | _ -> ()
 
   interface IDisposable with
     member x.Dispose() =
@@ -239,6 +284,53 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
 
       for (_, cts) in agents.Values do
         cts.Cancel()
+
+/// The last analysis batch started for each file: the version it analyzes and its number. A batch that a later one
+/// for the same or a newer version replaced must publish nothing: with the same version, its result for an earlier
+/// configuration would otherwise replace what the later batch reported or cleared. A later batch for an older version
+/// (a check that finished late, or a reopened document) replaces no batch.
+type AnalysisBatches() =
+  let batches =
+    System.Collections.Concurrent.ConcurrentDictionary<string<LocalPath>, struct (Version * int64)>()
+
+  let counter = ref 0L
+
+  /// Starts a batch for `version` of the file and returns its number.
+  member _.Start(file: string<LocalPath>, version: Version) =
+    let batch = Interlocked.Increment(&counter.contents)
+
+    // Two batches can start at once: the one with the higher number stays.
+    batches.AddOrUpdate(
+      file,
+      struct (version, batch),
+      (fun _ (struct (_, latest) as recorded) -> if batch > latest then struct (version, batch) else recorded)
+    )
+    |> ignore<struct (Version * int64)>
+
+    batch
+
+  /// Whether a later batch for the same or a newer version of the file replaced `batch`, which analyzes `version`.
+  member _.IsSuperseded(file: string<LocalPath>, version: Version, batch: int64) =
+    match batches.TryGetValue file with
+    | true, struct (latestVersion, latest) -> latest <> batch && latestVersion >= version
+    | _ -> false
+
+  /// Forgets the file, as when its diagnostics are dropped.
+  member _.Forget(file: string<LocalPath>) = batches.TryRemove file |> ignore<bool * struct (Version * int64)>
+
+  member _.Count = batches.Count
+
+module AnalyzerClears =
+  /// Runs the clears one after the other. One that fails is passed to `onFailure` with its name and does not stop the
+  /// others.
+  let runEach (onFailure: string -> exn -> unit) (clears: (string * Async<unit>) list) =
+    async {
+      for (name, clear) in clears do
+        try
+          do! clear
+        with e ->
+          onFailure name e
+    }
 
 module Async =
   open System.Threading.Tasks
