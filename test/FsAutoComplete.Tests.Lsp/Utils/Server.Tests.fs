@@ -167,6 +167,122 @@ let tests state =
               (fun collection uri -> collection.SetForAndWait(uri, "test", 2, [||]))
               (UMX.tag "file:///diagnostic-wait-version.fs")
         })
+      testCaseAsync
+        "a clear of a source that never reported drops a late older result until the document is reopened"
+        (async {
+          let sent = ResizeArray<int option * Diagnostic[]>()
+          let send _ version diagnostics = async { sent.Add(version, diagnostics) }
+          use collection = new DiagnosticCollection(send)
+          let uri: DocumentUri = UMX.tag "file:///diagnostic-clear-nothing.fs"
+          let diagnostic = Unchecked.defaultof<Diagnostic>
+
+          // Emptied at version 10, then the check of version 9 finishes late.
+          do! collection.ClearForAndWait(uri, "test", 10)
+          Expect.isEmpty sent "Clearing a source that reported nothing sends nothing"
+          do! collection.SetForAndWait(uri, "test", 9, [| diagnostic |])
+          Expect.isEmpty sent "A result older than the clear must be dropped"
+
+          // The document is opened again and starts again at version 1.
+          collection.ReopenFor uri
+          do! collection.SetForAndWait(uri, "test", 1, [| diagnostic |])
+
+          Expect.hasLength sent 1 "The reopened document's diagnostics must be accepted"
+          Expect.equal (fst sent[0]) (Some 1) "The reopened document's version must be sent"
+        })
+      testCaseAsync
+        "a clear of a source that reported no diagnostics drops a late older result"
+        (async {
+          let sent = ResizeArray<int option * Diagnostic[]>()
+          let send _ version diagnostics = async { sent.Add(version, diagnostics) }
+          use collection = new DiagnosticCollection(send)
+          let uri: DocumentUri = UMX.tag "file:///diagnostic-clear-empty.fs"
+          let diagnostic = Unchecked.defaultof<Diagnostic>
+
+          do! collection.SetForAndWait(uri, "test", 3, [||])
+          do! collection.ClearForAndWait(uri, "test", 6)
+          Expect.hasLength sent 1 "Clearing a source that shows nothing sends nothing"
+          do! collection.SetForAndWait(uri, "test", 4, [| diagnostic |])
+
+          Expect.hasLength sent 1 "A result older than the clear must be dropped"
+        })
+      testCaseAsync
+        "a clear empties what a source reported and accepts the same version again"
+        (async {
+          let sent = ResizeArray<int option * Diagnostic[]>()
+          let send _ version diagnostics = async { sent.Add(version, diagnostics) }
+          use collection = new DiagnosticCollection(send)
+          let uri: DocumentUri = UMX.tag "file:///diagnostic-clear-reported.fs"
+          let diagnostic = Unchecked.defaultof<Diagnostic>
+
+          do! collection.SetForAndWait(uri, "test", 2, [| diagnostic |])
+          do! collection.ClearForAndWait(uri, "test", 3)
+          do! collection.SetForAndWait(uri, "test", 1, [| diagnostic |])
+
+          Expect.hasLength sent 2 "An older result must not come back after the clear"
+          Expect.isEmpty (snd sent[1]) "The clear must send no diagnostics"
+
+          // Turned on again without a change to the text.
+          do! collection.SetForAndWait(uri, "test", 3, [| diagnostic |])
+          Expect.hasLength sent 3 "A result for the cleared version must be accepted"
+          Expect.hasLength (snd sent[2]) 1 "The re-enabled source's diagnostics must be sent"
+        })
+      testCase "a later batch for the same version replaces an earlier one"
+      <| fun () ->
+        let batches = AnalysisBatches()
+        let file: string<LocalPath> = UMX.tag "/analysis-same-version.fs"
+        // The analyzer was turned off and the unchanged text checked again.
+        let earlier = batches.Start(file, 4)
+        let later = batches.Start(file, 4)
+        Expect.isTrue (batches.IsSuperseded(file, 4, earlier)) "The earlier batch must publish nothing"
+        Expect.isFalse (batches.IsSuperseded(file, 4, later)) "The later batch must publish"
+      testCase "a later batch for an older version replaces no batch"
+      <| fun () ->
+        let batches = AnalysisBatches()
+        let file: string<LocalPath> = UMX.tag "/analysis-late-check.fs"
+        // The check of version 5 finished after the check of version 6.
+        let newer = batches.Start(file, 6)
+        let late = batches.Start(file, 5)
+        Expect.isFalse (batches.IsSuperseded(file, 6, newer)) "The batch for the newer version must publish"
+        Expect.isFalse (batches.IsSuperseded(file, 5, late)) "The late batch replaced nothing that is newer"
+        let next = batches.Start(file, 6)
+        Expect.isTrue (batches.IsSuperseded(file, 5, late)) "A batch for a newer version replaces the late one"
+        Expect.isTrue (batches.IsSuperseded(file, 6, newer)) "A later batch for the same version replaces the first"
+        Expect.isFalse (batches.IsSuperseded(file, 6, next)) "The last batch must publish"
+      testCase "a forgotten file starts again"
+      <| fun () ->
+        let batches = AnalysisBatches()
+        let file: string<LocalPath> = UMX.tag "/analysis-forgotten.fs"
+        let closed = batches.Start(file, 10)
+        batches.Forget file
+        Expect.equal batches.Count 0 "A forgotten file must not be kept"
+        Expect.isFalse (batches.IsSuperseded(file, 10, closed)) "Nothing replaced the batch of a forgotten file"
+        // Reopened, at a lower version.
+        let reopened = batches.Start(file, 1)
+        Expect.isFalse (batches.IsSuperseded(file, 1, reopened)) "The reopened document's batch must publish"
+        Expect.equal batches.Count 1 "Only the reopened document is kept"
+      testCaseAsync
+        "a failing clear does not stop the others"
+        (async {
+          let ran = ResizeArray<string>()
+          let failures = ResizeArray<string>()
+          let failure = InvalidOperationException "clear failed"
+
+          do!
+            [
+              "first", async { ran.Add "first" }
+              "failing", async { return raise failure }
+              "cancelled", async { return raise (OperationCanceledException()) }
+              "last", async { ran.Add "last" }
+            ]
+            |> AnalyzerClears.runEach (fun name e ->
+              failures.Add name
+
+              if name = "failing" then
+                Expect.isTrue (Object.ReferenceEquals(e, failure)) "The failure must be passed on")
+
+          Expect.sequenceEqual ran [ "first"; "last" ] "The clears after a failure must run"
+          Expect.sequenceEqual failures [ "failing"; "cancelled" ] "Each failure must be reported by name"
+        })
       testList
         "no root path"
         [
