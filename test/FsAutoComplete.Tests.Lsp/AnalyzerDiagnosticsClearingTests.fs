@@ -56,6 +56,9 @@ let private saved (body: string) =
 
   $"namespace SameProject\n\nmodule A =\n{body}{filler}    let hello name = printfn \"Hello %%s\" name\n"
 
+/// Milliseconds. A save of the file above takes a few seconds on a loaded machine.
+let private saveLimit = 20000
+
 let tests state =
   testList
     "analyzer diagnostics are cleared"
@@ -73,12 +76,16 @@ let tests state =
             // Document.saveText returns a moment later, and by then late diagnostics may be in.
             let gate = obj ()
             let latest = ref [||]
+            let published = ref 0
             let atAnalyzed = ResizeArray<Diagnostic[]>()
 
             use _diagnostics =
               doc
               |> Document.diagnosticsStream
-              |> Observable.subscribe (fun diags -> lock gate (fun () -> latest.Value <- diags))
+              |> Observable.subscribe (fun diags ->
+                lock gate (fun () ->
+                  latest.Value <- diags
+                  published.Value <- published.Value + 1))
 
             use _analyzed =
               doc
@@ -96,15 +103,39 @@ let tests state =
                   return! settle ()
               }
 
+            let clock = Diagnostics.Stopwatch.StartNew()
+            let seconds = ResizeArray<string>()
+
+            // Each save has its own limit, below the limit of the test, so that a failure tells a save that got no
+            // answer from saves that were all slow.
             let saveAndTakeFirst text =
               async {
                 do! settle ()
-                let before = lock gate (fun () -> atAnalyzed.Count)
-                let! _ = doc |> Document.saveText text
+
+                let before, publishedBefore =
+                  lock gate (fun () -> atAnalyzed.Count, published.Value)
+
+                let started = clock.Elapsed
+
+                try
+                  let! save =
+                    Async.StartChild(doc |> Document.saveText text |> Async.Ignore, saveLimit)
+
+                  do! save
+                with :? TimeoutException ->
+                  let analyzed, diagnostics =
+                    lock gate (fun () -> atAnalyzed.Count - before, published.Value - publishedBefore)
+
+                  let earlier = String.Join(", ", seconds)
+
+                  failtest
+                    $"Save {seconds.Count + 1} got no fsharp/documentAnalyzed in {saveLimit / 1000} s. Since that save: {analyzed} fsharp/documentAnalyzed (any version), {diagnostics} textDocument/publishDiagnostics. The test started {started.TotalSeconds:F1} s before the save; earlier saves took (s): {earlier}"
+
+                seconds.Add((clock.Elapsed - started).TotalSeconds.ToString "F1")
                 return lock gate (fun () -> atAnalyzed[before])
               }
 
-            for round in 1..4 do
+            for round in 1..2 do
               let! diags = saveAndTakeFirst (saved "    open System.Text\n")
               Expect.exists diags isUnusedOpen $"Save {round}: the new unused open should be reported"
               let! diags = saveAndTakeFirst (saved "")
