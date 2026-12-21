@@ -235,19 +235,20 @@ let tests state =
         let later = batches.Start(file, 4)
         Expect.isTrue (batches.IsSuperseded(file, 4, earlier)) "The earlier batch must publish nothing"
         Expect.isFalse (batches.IsSuperseded(file, 4, later)) "The later batch must publish"
-      testCase "a later batch for an older version replaces no batch"
+      testCase "a late batch for an older version replaces no batch"
       <| fun () ->
         let batches = AnalysisBatches()
         let file: string<LocalPath> = UMX.tag "/analysis-late-check.fs"
-        // The check of version 5 finished after the check of version 6.
-        let newer = batches.Start(file, 6)
+        // Two checks of version 6, then the check of version 5 finishes late.
+        let first = batches.Start(file, 6)
+        let second = batches.Start(file, 6)
         let late = batches.Start(file, 5)
-        Expect.isFalse (batches.IsSuperseded(file, 6, newer)) "The batch for the newer version must publish"
-        Expect.isFalse (batches.IsSuperseded(file, 5, late)) "The late batch replaced nothing that is newer"
-        let next = batches.Start(file, 6)
-        Expect.isTrue (batches.IsSuperseded(file, 5, late)) "A batch for a newer version replaces the late one"
-        Expect.isTrue (batches.IsSuperseded(file, 6, newer)) "A later batch for the same version replaces the first"
-        Expect.isFalse (batches.IsSuperseded(file, 6, next)) "The last batch must publish"
+        Expect.isTrue (batches.IsSuperseded(file, 6, first)) "The late batch must not bring the first one back"
+        Expect.isFalse (batches.IsSuperseded(file, 6, second)) "The last batch for the newest version must publish"
+        Expect.isTrue (batches.IsSuperseded(file, 5, late)) "A batch for an older version must publish nothing"
+        let next = batches.Start(file, 7)
+        Expect.isTrue (batches.IsSuperseded(file, 6, second)) "A batch for a newer version replaces it"
+        Expect.isFalse (batches.IsSuperseded(file, 7, next)) "The batch for the newest version must publish"
       testCase "a forgotten file starts again"
       <| fun () ->
         let batches = AnalysisBatches()

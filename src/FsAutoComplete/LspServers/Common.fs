@@ -285,10 +285,10 @@ type DiagnosticCollection(sendDiagnostics: DocumentUri -> int option -> Diagnost
       for (_, cts) in agents.Values do
         cts.Cancel()
 
-/// The last analysis batch started for each file: the version it analyzes and its number. A batch that a later one
-/// for the same or a newer version replaced must publish nothing: with the same version, its result for an earlier
-/// configuration would otherwise replace what the later batch reported or cleared. A later batch for an older version
-/// (a check that finished late, or a reopened document) replaces no batch.
+/// The latest analysis batch of each file: the one for its highest version and, for that version, the last started.
+/// A batch that a later one for the same or a newer version replaced must publish nothing: with the same version, its
+/// result for an earlier configuration would otherwise replace what the later batch reported or cleared. A batch for
+/// an older version (a check that finished late) is replaced from its start.
 type AnalysisBatches() =
   let batches =
     System.Collections.Concurrent.ConcurrentDictionary<string<LocalPath>, struct (Version * int64)>()
@@ -299,11 +299,16 @@ type AnalysisBatches() =
   member _.Start(file: string<LocalPath>, version: Version) =
     let batch = Interlocked.Increment(&counter.contents)
 
-    // Two batches can start at once: the one with the higher number stays.
+    // The record of the highest version stays: a batch for an older version, from a check that finished late, must not
+    // hide that an earlier batch for the newer version was replaced. Of two batches for one version, the later stays.
     batches.AddOrUpdate(
       file,
       struct (version, batch),
-      (fun _ (struct (_, latest) as recorded) -> if batch > latest then struct (version, batch) else recorded)
+      (fun _ (struct (latestVersion, latest) as recorded) ->
+        if version > latestVersion || (version = latestVersion && batch > latest) then
+          struct (version, batch)
+        else
+          recorded)
     )
     |> ignore<struct (Version * int64)>
 
@@ -315,7 +320,7 @@ type AnalysisBatches() =
     | true, struct (latestVersion, latest) -> latest <> batch && latestVersion >= version
     | _ -> false
 
-  /// Forgets the file, as when its diagnostics are dropped.
+  /// Forgets the file: when its diagnostics are dropped, and when it is opened again and its versions start over.
   member _.Forget(file: string<LocalPath>) = batches.TryRemove file |> ignore<bool * struct (Version * int64)>
 
   member _.Count = batches.Count

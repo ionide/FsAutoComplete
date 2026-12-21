@@ -756,27 +756,34 @@ type AdaptiveState
       // an earlier one, and nothing else would take that back.
       let uri = Path.LocalPathToUri filePath
 
-      do!
-        idle
-        |> List.map (fun (_, kind, _) ->
-          kind,
-          asyncEx {
-            let! ct = Async.CancellationToken
-            use! _l = analyzersLocker.LockAsync(ct)
-            throwIfSuperseded ()
-            do! diagnosticCollections.ClearForAndWait(uri, kind, file.Version)
-          })
-        // One failure must not stop the other analyzers or fsharp/documentAnalyzed.
-        |> AnalyzerClears.runEach (fun kind e ->
-          match e with
-          | :? OperationCanceledException ->
-            logger.debug (Log.setMessage "Clearing {kind} cancelled" >> Log.addContext "kind" kind)
-          | e ->
-            logger.error (
-              Log.setMessage "Clearing {kind} failed"
-              >> Log.addContext "kind" kind
-              >> Log.addExn e
-            ))
+      // Behind analyzersLocker once for all the clears: the file waits its turn behind the analyzers of other files
+      // one time, not once for each clear.
+      if not idle.IsEmpty then
+        try
+          do!
+            asyncEx {
+              let! ct = Async.CancellationToken
+              use! _l = analyzersLocker.LockAsync(ct)
+              throwIfSuperseded ()
+
+              do!
+                idle
+                |> List.map (fun (_, kind, _) -> kind, diagnosticCollections.ClearForAndWait(uri, kind, file.Version))
+                // One failure must not stop the other clears, the analyzers or fsharp/documentAnalyzed.
+                |> AnalyzerClears.runEach (fun kind e ->
+                  match e with
+                  | :? OperationCanceledException ->
+                    logger.debug (Log.setMessage "Clearing {kind} cancelled" >> Log.addContext "kind" kind)
+                  | e ->
+                    logger.error (
+                      Log.setMessage "Clearing {kind} failed"
+                      >> Log.addContext "kind" kind
+                      >> Log.addExn e
+                    ))
+            }
+        with
+        | :? OperationCanceledException -> logger.debug (Log.setMessage "Clearing the idle analyzers cancelled")
+        | e -> logger.error (Log.setMessage "Clearing the idle analyzers failed" >> Log.addExn e)
 
       let analyzers = running |> List.map (fun (_, _, check) -> check)
 
@@ -1624,15 +1631,18 @@ type AdaptiveState
             // fsharp/documentAnalyzed is still sent.
             | e -> logger.error (Log.setMessage "Clearing the external analyzers failed" >> Log.addExn e)
 
-          do!
-            lspClient.NotifyDocumentAnalyzed
-              {
-                TextDocument =
-                  {
-                    Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
-                    Version = checkedFile.VolatileFile.Version
-                  }
-              }
+          // A replaced batch published nothing, so the version is not analyzed yet: the batch that replaced it tells
+          // the client, once its own results are out.
+          if not (isSuperseded ()) then
+            do!
+              lspClient.NotifyDocumentAnalyzed
+                {
+                  TextDocument =
+                    {
+                      Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
+                      Version = checkedFile.VolatileFile.Version
+                    }
+                }
         with
         | :? OperationCanceledException -> ()
         | ex -> logger.error (Log.setMessage "Analyzing a checked file failed" >> Log.addExn ex)
@@ -2853,12 +2863,15 @@ type AdaptiveState
         )
 
         diagnosticCollections.ClearFor(uri)
-        analysisBatches.Forget filePath
       else
         logger.info (
           Log.setMessage "File {file} exists inside workspace so diagnostics will not be cleared"
           >> Log.addContext "file" filePath
         )
+
+      // The closed document's versions are over: a later check of the file, from disk or opened again, starts at a
+      // lower one and must not count as replaced.
+      analysisBatches.Forget filePath
     }
 
   let getDependentFilesForFile file =
@@ -3003,6 +3016,7 @@ type AdaptiveState
         // A workspace file keeps its diagnostics when closed; the versions they were reported for belong to the
         // closed document.
         diagnosticCollections.ReopenFor(Path.LocalPathToUri filePath)
+        analysisBatches.Forget filePath
         updateOpenFiles file
 
         do!
