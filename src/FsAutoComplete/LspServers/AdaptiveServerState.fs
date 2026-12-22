@@ -1594,55 +1594,60 @@ type AdaptiveState
         try
           let config = config |> AVal.force
           let file = checkedFile.VolatileFile
-          let batch = analysisBatches.Start(file.FileName, file.Version)
-          let isSuperseded () = analysisBatches.IsSuperseded(file.FileName, file.Version, batch)
-          // Runs for an empty file too: it takes back what the analyzers reported before the file was emptied.
-          do! builtInCompilerAnalyzers config isSuperseded file checkedFile.ParseAndCheckResults
 
-          if checkedFile.VolatileFile.Source.Length > 0 && config.EnableAnalyzers then
-            let analyzerPaths = analyzerPaths |> AVal.force
+          let analyze isSuperseded =
+            async {
+              // Runs for an empty file too: it takes back what the analyzers reported before the file was emptied.
+              do! builtInCompilerAnalyzers config isSuperseded file checkedFile.ParseAndCheckResults
 
-            do!
-              runAnalyzers
-                isSuperseded
-                config
-                analyzerPaths
-                checkedFile.ParseAndCheckResults
-                checkedFile.VolatileFile
-                checkedFile.Options
-                checkedFile.CompilerOptions
-          else
-            try
-              do!
-                asyncEx {
-                  let! ct = Async.CancellationToken
-                  use! _l = externalAnalyzersPublishLocker.LockAsync(ct)
+              if checkedFile.VolatileFile.Source.Length > 0 && config.EnableAnalyzers then
+                let analyzerPaths = analyzerPaths |> AVal.force
 
-                  if not (isSuperseded ()) then
-                    do!
-                      diagnosticCollections.ClearForAndWait(
-                        Path.LocalPathToUri file.FileName,
-                        externalAnalyzersKind,
-                        file.Version
-                      )
-                }
-            with
-            | :? OperationCanceledException -> ()
-            // fsharp/documentAnalyzed is still sent.
-            | e -> logger.error (Log.setMessage "Clearing the external analyzers failed" >> Log.addExn e)
+                do!
+                  runAnalyzers
+                    isSuperseded
+                    config
+                    analyzerPaths
+                    checkedFile.ParseAndCheckResults
+                    checkedFile.VolatileFile
+                    checkedFile.Options
+                    checkedFile.CompilerOptions
+              else
+                try
+                  do!
+                    asyncEx {
+                      let! ct = Async.CancellationToken
+                      use! _l = externalAnalyzersPublishLocker.LockAsync(ct)
 
-          // A replaced batch published nothing, so the version is not analyzed yet: the batch that replaced it tells
-          // the client, once its own results are out.
-          if not (isSuperseded ()) then
-            do!
-              lspClient.NotifyDocumentAnalyzed
-                {
-                  TextDocument =
-                    {
-                      Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
-                      Version = checkedFile.VolatileFile.Version
+                      if not (isSuperseded ()) then
+                        do!
+                          diagnosticCollections.ClearForAndWait(
+                            Path.LocalPathToUri file.FileName,
+                            externalAnalyzersKind,
+                            file.Version
+                          )
                     }
-                }
+                with
+                | :? OperationCanceledException -> ()
+                // fsharp/documentAnalyzed is still sent.
+                | e -> logger.error (Log.setMessage "Clearing the external analyzers failed" >> Log.addExn e)
+            }
+
+          // Inside async: the call itself sends the notification.
+          let notify =
+            async {
+              do!
+                lspClient.NotifyDocumentAnalyzed
+                  {
+                    TextDocument =
+                      {
+                        Uri = checkedFile.VolatileFile.FileName |> Path.LocalPathToUri
+                        Version = checkedFile.VolatileFile.Version
+                      }
+                  }
+            }
+
+          do! analysisBatches.Run(file.FileName, file.Version, analyze, notify)
         with
         | :? OperationCanceledException -> ()
         | ex -> logger.error (Log.setMessage "Analyzing a checked file failed" >> Log.addExn ex)

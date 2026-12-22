@@ -320,6 +320,21 @@ type AnalysisBatches() =
     | true, struct (latestVersion, latest) -> latest <> batch && latestVersion >= version
     | _ -> false
 
+  /// Runs one batch for `version` of the file: `analyze`, which gets a function that tells whether a later batch
+  /// replaced this one, then `notify`. A replaced batch published nothing, so it does not notify: the version is not
+  /// analyzed yet, and the batch that replaced it tells the client once its own results are out.
+  member this.Run
+    (file: string<LocalPath>, version: Version, analyze: (unit -> bool) -> Async<unit>, notify: Async<unit>)
+    =
+    async {
+      let batch = this.Start(file, version)
+      let isSuperseded () = this.IsSuperseded(file, version, batch)
+      do! analyze isSuperseded
+
+      if not (isSuperseded ()) then
+        do! notify
+    }
+
   /// Forgets the file: when its diagnostics are dropped, and when it is opened again and its versions start over.
   member _.Forget(file: string<LocalPath>) = batches.TryRemove file |> ignore<bool * struct (Version * int64)>
 

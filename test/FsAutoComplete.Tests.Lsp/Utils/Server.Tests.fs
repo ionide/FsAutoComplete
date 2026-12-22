@@ -261,6 +261,66 @@ let tests state =
         let reopened = batches.Start(file, 1)
         Expect.isFalse (batches.IsSuperseded(file, 1, reopened)) "The reopened document's batch must publish"
         Expect.equal batches.Count 1 "Only the reopened document is kept"
+      // The order a save produces, forced: its first batch is still analyzing when the second check of the same
+      // version comes in and is analyzed to the end.
+      testCaseAsync
+        "a batch replaced while it analyzes does not notify"
+        (async {
+          let batches = AnalysisBatches()
+          let file: string<LocalPath> = UMX.tag "/analysis-replaced-while-running.fs"
+          let notified = ResizeArray<string>()
+          let replacedSeenByFirst = ref false
+
+          let firstAnalyzes =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+          let release =
+            TaskCompletionSource<unit>(TaskCreationOptions.RunContinuationsAsynchronously)
+
+          let! first =
+            batches.Run(
+              file,
+              4,
+              (fun isSuperseded ->
+                async {
+                  firstAnalyzes.SetResult()
+                  do! Async.AwaitTask release.Task
+                  replacedSeenByFirst.Value <- isSuperseded ()
+                }),
+              async { lock notified (fun () -> notified.Add "first") }
+            )
+            |> Async.StartChild
+
+          do! Async.AwaitTask firstAnalyzes.Task
+
+          do!
+            batches.Run(
+              file,
+              4,
+              (fun isSuperseded ->
+                async { Expect.isFalse (isSuperseded ()) "Nothing replaced the second batch while it analyzed" }),
+              async { lock notified (fun () -> notified.Add "second") }
+            )
+
+          release.SetResult()
+          do! first
+
+          Expect.isTrue replacedSeenByFirst.Value "The first batch must see that it was replaced, and publish nothing"
+
+          Expect.sequenceEqual
+            notified
+            [ "second" ]
+            "Only the batch that replaced the first one must say that the version is analyzed"
+        })
+      testCaseAsync
+        "a batch that nothing replaced notifies after its analysis"
+        (async {
+          let batches = AnalysisBatches()
+          let file: string<LocalPath> = UMX.tag "/analysis-alone.fs"
+          let steps = ResizeArray<string>()
+          do! batches.Run(file, 1, (fun _ -> async { steps.Add "analyze" }), async { steps.Add "notify" })
+          Expect.sequenceEqual steps [ "analyze"; "notify" ] "The notification must follow the analysis"
+        })
       testCaseAsync
         "a failing clear does not stop the others"
         (async {

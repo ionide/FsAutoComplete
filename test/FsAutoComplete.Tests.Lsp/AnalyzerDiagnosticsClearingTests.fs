@@ -1,8 +1,6 @@
 module FsAutoComplete.Tests.AnalyzerDiagnosticsClearingTests
 
-open System
 open Expecto
-open FSharp.Control.Reactive
 open FsAutoComplete.LspHelpers
 open Helpers
 open Utils.Server
@@ -38,108 +36,27 @@ let private changeConfig (config: FSharpConfigDto) (doc: Document) =
 let private sameProjectRoot =
   System.IO.Path.Combine(__SOURCE_DIRECTORY__, "TestCases", "DependentFileChecking", "SameProject")
 
-/// Every built-in analyzer, so that a batch takes a while and a save's second check starts while it runs.
-let private allAnalyzers =
-  { config with
-      UnusedDeclarationsAnalyzer = Some true
-      SimplifyNameAnalyzer = Some true
-      UnnecessaryParenthesesAnalyzer = Some true
-  }
-
-/// A.fs of the project with `body` in its module, and enough code to keep the analyzers busy.
+/// A.fs of the project with `body` in its module.
 let private saved (body: string) =
-  let filler =
-    [
-      for i in 1..2000 -> $"    let value{i} = (System.String.Concat(\"a\", string {i}))\n"
-    ]
-    |> String.concat ""
-
-  $"namespace SameProject\n\nmodule A =\n{body}{filler}    let hello name = printfn \"Hello %%s\" name\n"
-
-/// Milliseconds. A save of the file above takes a few seconds on a loaded machine.
-let private saveLimit = 20000
+  $"namespace SameProject\n\nmodule A =\n{body}    let hello name = printfn \"Hello %%s\" name\n"
 
 let tests state =
   testList
     "analyzer diagnostics are cleared"
     [
-      // A save checks the file twice at one version: as the open file, and with the files that depend on it. The
-      // second batch replaces the first, which must then not say that the version is analyzed.
-      serverTestListForPreparedProjects "saved file" state allAnalyzers (Some sameProjectRoot) (fun server ->
+      // A save checks the file twice at one version: as the open file, and with the files that depend on it. Which
+      // of the two batches says that the version is analyzed is tested with AnalysisBatches.Run, where the order can
+      // be set; this only checks that a save is answered, with the results of the saved text.
+      serverTestListForPreparedProjects "saved file" state config (Some sameProjectRoot) (fun server ->
         [
-          testCaseAsync "fsharp/documentAnalyzed after a save comes with the diagnostics"
+          testCaseAsync "a save is answered with the diagnostics of the saved text"
           <| async {
             let! (doc, _) = server |> Server.openDocument "A.fs"
             use doc = doc
-
-            // The diagnostics the client has at each fsharp/documentAnalyzed, taken when the notification arrives:
-            // Document.saveText returns a moment later, and by then late diagnostics may be in.
-            let gate = obj ()
-            let latest = ref [||]
-            let published = ref 0
-            let atAnalyzed = ResizeArray<Diagnostic[]>()
-
-            use _diagnostics =
-              doc
-              |> Document.diagnosticsStream
-              |> Observable.subscribe (fun diags ->
-                lock gate (fun () ->
-                  latest.Value <- diags
-                  published.Value <- published.Value + 1))
-
-            use _analyzed =
-              doc
-              |> Document.analyzedStream
-              |> Observable.subscribe (fun _ -> lock gate (fun () -> atAnalyzed.Add latest.Value))
-
-            // A save may be answered twice, once for each of its checks. Waits until no more notifications come, so
-            // that a late one is not taken for the answer to the next save.
-            let rec settle () =
-              async {
-                let before = lock gate (fun () -> atAnalyzed.Count)
-                do! Async.Sleep 300
-
-                if lock gate (fun () -> atAnalyzed.Count) <> before then
-                  return! settle ()
-              }
-
-            let clock = Diagnostics.Stopwatch.StartNew()
-            let seconds = ResizeArray<string>()
-
-            // Each save has its own limit, below the limit of the test, so that a failure tells a save that got no
-            // answer from saves that were all slow.
-            let saveAndTakeFirst text =
-              async {
-                do! settle ()
-
-                let before, publishedBefore =
-                  lock gate (fun () -> atAnalyzed.Count, published.Value)
-
-                let started = clock.Elapsed
-
-                try
-                  let! save =
-                    Async.StartChild(doc |> Document.saveText text |> Async.Ignore, saveLimit)
-
-                  do! save
-                with :? TimeoutException ->
-                  let analyzed, diagnostics =
-                    lock gate (fun () -> atAnalyzed.Count - before, published.Value - publishedBefore)
-
-                  let earlier = String.Join(", ", seconds)
-
-                  failtest
-                    $"Save {seconds.Count + 1} got no fsharp/documentAnalyzed in {saveLimit / 1000} s. Since that save: {analyzed} fsharp/documentAnalyzed (any version), {diagnostics} textDocument/publishDiagnostics. The test started {started.TotalSeconds:F1} s before the save; earlier saves took (s): {earlier}"
-
-                seconds.Add((clock.Elapsed - started).TotalSeconds.ToString "F1")
-                return lock gate (fun () -> atAnalyzed[before])
-              }
-
-            for round in 1..2 do
-              let! diags = saveAndTakeFirst (saved "    open System.Text\n")
-              Expect.exists diags isUnusedOpen $"Save {round}: the new unused open should be reported"
-              let! diags = saveAndTakeFirst (saved "")
-              Expect.isFalse (diags |> Array.exists isUnusedOpen) $"Save {round}: the removed open should be gone"
+            let! diags = doc |> Document.saveText (saved "    open System.Text\n")
+            Expect.exists diags isUnusedOpen "The new unused open should be reported"
+            let! diags = doc |> Document.saveText (saved "")
+            Expect.isFalse (diags |> Array.exists isUnusedOpen) "The removed open should be gone"
           }
         ])
       // A server for each test: the second and third change its configuration.
