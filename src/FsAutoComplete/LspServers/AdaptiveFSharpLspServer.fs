@@ -1736,7 +1736,14 @@ type AdaptiveFSharpLspServer
             )
 
           let! res =
-            Commands.symbolImplementationProject getProjectOptions getUsesOfSymbol getAllProjects tyRes pos lineStr
+            Commands.symbolImplementationProject
+              getProjectOptions
+              getUsesOfSymbol
+              getAllProjects
+              state.GetParseResults
+              tyRes
+              pos
+              lineStr
             |> AsyncResult.ofCoreResponse
 
           match res with
