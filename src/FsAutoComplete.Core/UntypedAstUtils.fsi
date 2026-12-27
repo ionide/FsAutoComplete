@@ -83,6 +83,14 @@ module NullableTypes =
   /// such as <c>string | null</c>.
   val collectNullKeywordRanges: ast: ParsedInput -> Range seq
 
+module BaseTypes =
+  open FSharp.Compiler.Syntax
+  open FSharp.Compiler.Text
+
+  /// Collect the source ranges of the names of the types that are implemented or inherited: in `interface IFoo with`,
+  /// `inherit Foo()`, and object expressions. The type arguments are not part of the range.
+  val collectRanges: ast: ParsedInput -> Range array
+
 module FsacSemanticTokenSites =
   open FSharp.Compiler.Syntax
   open FSharp.Compiler.Text

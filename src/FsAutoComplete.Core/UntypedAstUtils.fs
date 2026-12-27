@@ -684,6 +684,49 @@ module FoldingRange =
     walkAst walker input
     walker.Ranges |> Seq.toList
 
+/// Utilities for finding the types that other types and object expressions implement or inherit.
+module BaseTypes =
+  open FSharp.Compiler.Text
+  open FSharp.Compiler.Syntax
+
+  type private BaseTypeWalker() =
+    inherit SyntaxCollectorBase()
+    let ranges = ResizeArray<Range>()
+
+    let rec add (t: SynType) =
+      match t with
+      | SynType.App(typeName = typeName) -> add typeName
+      | t -> ranges.Add t.Range
+
+    override _.WalkMember m =
+      match m with
+      | SynMemberDefn.Interface(interfaceType = t)
+      | SynMemberDefn.ImplicitInherit(inheritType = t)
+      | SynMemberDefn.Inherit(baseType = Some t) -> add t
+      | _ -> ()
+
+    override _.WalkMemberSig m =
+      match m with
+      | SynMemberSig.Interface(interfaceType = t)
+      | SynMemberSig.Inherit(inheritedType = t) -> add t
+      | _ -> ()
+
+    override _.WalkExpr e =
+      match e with
+      | SynExpr.ObjExpr(objType = t; extraImpls = extraImpls) ->
+        add t
+
+        for SynInterfaceImpl(interfaceTy = t) in extraImpls do
+          add t
+      | _ -> ()
+
+    member _.Ranges = ranges
+
+  let collectRanges (ast: ParsedInput) : Range array =
+    let walker = BaseTypeWalker()
+    walkAst walker ast
+    walker.Ranges.ToArray()
+
 /// Utilities for working with nullable type annotations such as `string | null`.
 module NullableTypes =
   open FSharp.Compiler.Text

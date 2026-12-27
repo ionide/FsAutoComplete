@@ -79,6 +79,46 @@ module CallHierarchyHelpers =
       && isCallableSymbol su.Symbol)
     |> Seq.toArray
 
+  /// Finds the innermost function, member, or module/type level value whose binding contains `pos`,
+  /// and returns the range of its binding, its glyph, and the identifiers of its name.
+  ///
+  /// A local value (`let result = callee ()`) is not a caller, the function around it is.
+  let tryFindEnclosingCaller (pos: FSharp.Compiler.Text.Position) (parseTree: ParsedInput) =
+    let isInsideExpression (path: SyntaxNode list) =
+      path
+      |> List.exists (function
+        | SyntaxNode.SynExpr _ -> true
+        | _ -> false)
+
+    let isMember (SynBinding(valData = SynValData(memberFlags = memberFlags))) = memberFlags.IsSome
+
+    let isFunction (SynBinding(headPat = headPat; expr = expr)) =
+      match headPat, expr with
+      | SynPat.LongIdent(argPats = SynArgPats.Pats(_ :: _)), _
+      | _, (SynExpr.Lambda _ | SynExpr.MatchLambda _) -> true
+      | _ -> false
+
+    (pos, parseTree)
+    ||> ParsedInput.tryPickLast (fun path node ->
+      match node with
+      | SyntaxNode.SynBinding(SynBinding(headPat = headPat) as binding) when
+        Range.rangeContainsPos binding.RangeOfBindingWithRhs pos
+        && (isMember binding || isFunction binding || not (isInsideExpression path))
+        ->
+        let glyph =
+          if isMember binding then
+            FSharpGlyph.Method
+          else
+            FSharpGlyph.Delegate
+
+        match headPat with
+        | SynPat.LongIdent(longDotId = longIdentWithDots) ->
+          Some(binding.RangeOfBindingWithRhs, glyph, longIdentWithDots.LongIdent)
+        | SynPat.Named(ident = SynIdent(ident, _); isThisVal = false) ->
+          Some(binding.RangeOfBindingWithRhs, glyph, [ ident ])
+        | _ -> None
+      | _ -> None)
+
   /// Gets the appropriate SymbolKind for a given FSharpSymbol
   let getSymbolKind (symbol: FSharpSymbol) =
     match symbol with
@@ -1696,7 +1736,14 @@ type AdaptiveFSharpLspServer
             )
 
           let! res =
-            Commands.symbolImplementationProject getProjectOptions getUsesOfSymbol getAllProjects tyRes pos lineStr
+            Commands.symbolImplementationProject
+              getProjectOptions
+              getUsesOfSymbol
+              getAllProjects
+              state.GetParseResults
+              tyRes
+              pos
+              lineStr
             |> AsyncResult.ofCoreResponse
 
           match res with
@@ -2576,39 +2623,24 @@ type AdaptiveFSharpLspServer
           let locationToCallHierarchyItem (loc: Location) =
             asyncOption {
 
-              // Don't process ourselves
-              if p.Item.SelectionRange.Start = loc.Range.Start then
-                do! None
-
               let fn = loc.Uri |> Path.FileUriToLocalPath |> Utils.normalizePath
+
+              // Don't process ourselves
+              if fn = filePath && p.Item.SelectionRange.Start = loc.Range.Start then
+                do! None
 
               let! parseResults = state.GetParseResults fn |> Async.map Result.toOption
 
               let! (fullBindingRange, glyph, bindingIdents) =
-                let pos = protocolPosToPos loc.Range.Start
-
-                (pos, parseResults.ParseTree)
-                ||> ParsedInput.tryPickLast (fun _path node ->
-                  let (|BindingClass|) =
-                    function
-                    | SynBinding(valData = SynValData(memberFlags = None)) -> FSharpGlyph.Delegate
-                    | _ -> FSharpGlyph.Method
-
-                  match node with
-                  | SyntaxNode.SynBinding(SynBinding(headPat = pat) as b & BindingClass glyph) when
-                    Range.rangeContainsPos b.RangeOfBindingWithRhs pos
-                    ->
-                    match pat with
-                    | SynPat.LongIdent(longDotId = longIdentWithDots) ->
-                      Some(b.RangeOfBindingWithRhs, glyph, longIdentWithDots.LongIdent)
-                    | SynPat.Named(ident = SynIdent(ident, _); isThisVal = false) ->
-                      Some(b.RangeOfBindingWithRhs, glyph, [ ident ])
-                    | _ -> None
-                  | _ -> None)
+                tryFindEnclosingCaller (protocolPosToPos loc.Range.Start) parseResults.ParseTree
 
               // We only want to use the last identifiers range because if we have a member like `self.MyMember`
               // F# Find Usages only works with the last identifier's range so we want to use `MyMember`.
               let! endRange = bindingIdents |> Seq.tryLast
+
+              // The name of the binding itself is a declaration, like an implementation of an abstract member, not a call
+              if fcsRangeToLsp endRange.idRange = loc.Range then
+                do! None
 
               // However we still want to display that whole name.
               let name = bindingIdents |> Seq.map (fun x -> x.idText) |> String.concat "."
@@ -2644,7 +2676,21 @@ type AdaptiveFSharpLspServer
             |> Async.parallel75
             |> Async.map (Array.choose id)
 
-          return Some references
+          // A caller is one item, with every place it calls from in `FromRanges`
+          let incomingCalls =
+            references
+            |> Array.groupBy (fun call -> call.From)
+            |> Array.map (fun (caller, calls) ->
+              {
+                From = caller
+                FromRanges =
+                  calls
+                  |> Array.collect (fun call -> call.FromRanges)
+                  |> Array.distinct
+                  |> Array.sortBy (fun range -> range.Start.Line, range.Start.Character)
+              })
+
+          return Some incomingCalls
         with e ->
           trace |> Tracing.recordException e
 

@@ -254,8 +254,36 @@ let private gotoTest state =
             | U2.C2 _ -> failtest "Should not be LocationLink result"
             | U2.C1(U2.C1 _) -> failtest "Should be multiple GotoResult, got single"
             | U2.C1(U2.C2 res) ->
-              Expect.isGreaterThanOrEqual res.Length 2 "Should have at least 2 implementation results"
               Expect.all res (fun r -> r.Uri.Contains "Library.fs") "All results should be in Library.fs"
+
+              let lines = res |> Array.map (fun r -> r.Range.Start.Line) |> Array.sort
+
+              Expect.equal
+                lines
+                [| 7u; 12u; 25u |]
+                "Should be the object expression, the class and the derived interface, not the other uses of the type"
+        })
+
+      testCaseAsync
+        "Go-to-implementation-on-generic-interface-definition"
+        (async {
+          let! server, path, _externalPath, _definitionPath = server
+
+          let p: ImplementationParams =
+            {
+              TextDocument = { Uri = Path.FilePathToUri path }
+              Position = { Line = 27u; Character = 7u }
+              WorkDoneToken = None
+              PartialResultToken = None
+            }
+
+          let! res = server.TextDocumentImplementation p
+
+          match res with
+          | Result.Ok(Some(U2.C1(U2.C1 location))) ->
+            Expect.stringContains location.Uri "Library.fs" "Result should be in Library.fs"
+            Expect.equal location.Range.Start.Line 31u "Result should be the interface implementation"
+          | res -> failtestf "Expected a single result, got %A" res
         })
 
       testCaseAsync

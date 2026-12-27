@@ -531,17 +531,40 @@ module Commands =
     getProjectOptions
     getUsesOfSymbol
     getAllProjects
+    (getParseResults: string<LocalPath> -> Async<Result<FSharpParseFileResults, string>>)
     (tyRes: ParseAndCheckResults)
     (pos: Position)
     lineStr
     =
 
-    let filterSymbols symbols =
-      symbols
-      |> Array.where (fun (su: FSharpSymbolUse) ->
-        su.IsFromDispatchSlotImplementation
-        || (su.IsFromType
-            && not (tyRes.GetParseResults.IsTypeAnnotationGivenAtPosition(su.Range.Start))))
+    /// Is the type used here as the one that is implemented or inherited? A type annotation, a type test, and so on, also
+    /// use the type. The symbol uses can be in any file, so each one is looked up in the syntax tree of its own file.
+    let filterSymbols (symbols: FSharpSymbolUse array) =
+      async {
+        let! filtered =
+          symbols
+          |> Array.filter (fun su -> su.IsFromDispatchSlotImplementation || su.IsFromType)
+          |> Array.groupBy (fun su -> su.Range.FileName)
+          |> Array.map (fun (file, uses) ->
+            async {
+              if uses |> Array.forall (fun su -> su.IsFromDispatchSlotImplementation) then
+                return uses
+              else
+                match! getParseResults (normalizePath file) with
+                | Error _ -> return uses
+                | Ok parseResults ->
+                  let baseTypes = BaseTypes.collectRanges parseResults.ParseTree
+
+                  return
+                    uses
+                    |> Array.filter (fun su ->
+                      su.IsFromDispatchSlotImplementation
+                      || baseTypes |> Array.exists (fun baseType -> rangeContainsRange baseType su.Range))
+            })
+          |> Async.parallel75
+
+        return Array.concat filtered
+      }
 
     async {
       match tyRes.TryGetSymbolUseAndUsages pos lineStr with
@@ -549,19 +572,21 @@ module Commands =
         let fsym = sym.Symbol
 
         if fsym.IsPrivateToFile then
-          return CoreResponse.Res(LocationResponse.Use(sym, filterSymbols usages))
+          let! symbols = filterSymbols usages
+          return CoreResponse.Res(LocationResponse.Use(sym, symbols))
         else if fsym.IsInternalToProject then
           let! opts = getProjectOptions tyRes.FileName
 
           let! symbols =
             getUsesOfSymbol (tyRes.FileName, [ UMX.untag tyRes.FileName, opts ], sym.Symbol)
 
-          return CoreResponse.Res(LocationResponse.Use(sym, filterSymbols symbols))
+          let! symbols = filterSymbols symbols
+          return CoreResponse.Res(LocationResponse.Use(sym, symbols))
         else
           let! projs = getAllProjects ()
           let! symbols = getUsesOfSymbol (tyRes.FileName, projs, sym.Symbol)
-          let symbols = filterSymbols symbols
-          return CoreResponse.Res(LocationResponse.Use(sym, filterSymbols symbols))
+          let! symbols = filterSymbols symbols
+          return CoreResponse.Res(LocationResponse.Use(sym, symbols))
       | Error e -> return CoreResponse.ErrorRes e
     }
 
