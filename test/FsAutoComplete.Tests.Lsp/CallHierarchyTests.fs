@@ -58,6 +58,33 @@ module LspRange =
     }
 
 
+/// The names of the callers of the symbol at the given position with the ranges they call it from, in source order
+let incomingCallers (server: CachedServer) uri line character =
+  async {
+    let! server = server
+
+    let! prepareResult =
+      server.Server.TextDocumentPrepareCallHierarchy(CallHierarchyPrepareParams.create uri line character)
+      |> Async.map resultOptionGet
+
+    let incomingParams: CallHierarchyIncomingCallsParams =
+      {
+        Item = prepareResult[0]
+        PartialResultToken = None
+        WorkDoneToken = None
+      }
+
+    let! incomingResult =
+      server.Server.CallHierarchyIncomingCalls incomingParams
+      |> Async.map resultOptionGet
+
+    return
+      incomingResult
+      |> Array.sortBy (fun call -> call.From.Range.Start.Line)
+      |> Array.map (fun call -> call.From.Name, List.ofArray call.FromRanges)
+      |> List.ofArray
+  }
+
 let incomingTests createServer =
   serverTestList "IncomingTests" createServer defaultConfigDto (Some incomingExamples) (fun server ->
     [
@@ -119,6 +146,33 @@ let incomingTests createServer =
           |> Async.map resultOptionGet
 
         Expect.equal incomingResult expectedIncomingResult "incomingResult"
+      }
+
+      testCaseAsync "Example2 - Calls are grouped by the enclosing function or member"
+      <| async {
+        let! (aDoc, _) = Server.openDocument "Example2.fsx" server
+        use aDoc = aDoc
+        let! callers = incomingCallers server aDoc.Uri 2u 9u
+
+        let expected =
+          [
+            "callsTwice", [ LspRange.create 5 20 5 26; LspRange.create 6 21 6 27 ]
+            "moduleValue", [ LspRange.create 9 22 9 28 ]
+            "_.Method", [ LspRange.create 13 25 13 31 ]
+            "local", [ LspRange.create 17 29 17 35 ]
+            "_.Run", [ LspRange.create 25 30 25 36 ]
+          ]
+
+        Expect.equal callers expected "callers of callee"
+      }
+
+      testCaseAsync "Example2 - An implementation of an abstract member is not a caller"
+      <| async {
+        let! (aDoc, _) = Server.openDocument "Example2.fsx" server
+        use aDoc = aDoc
+        let! callers = incomingCallers server aDoc.Uri 21u 18u
+
+        Expect.equal callers [ "useService", [ LspRange.create 27 49 27 52 ] ] "callers of IService.Run"
       }
     ])
 
