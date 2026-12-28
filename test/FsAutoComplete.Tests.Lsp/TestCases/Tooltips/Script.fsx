@@ -122,3 +122,15 @@ type UnannotatedDelegate = delegate of string -> int
 
 // FSI hash directives — hover tooltip for issue #1225
 #nowarn "40"
+
+// Operators that begin or end with a dot, hover shows their documentation at the call site
+/// Docs of the operator that begins and ends with a dot
+let (.>>.) x y = x + y
+
+/// Docs of the operator that ends with a dot
+let (>>.) x y = x + y
+
+/// Docs of the operator that begins with a dot
+let (.>>=) x y = x + y
+
+let dotOperatorUsage = 1 >>. 2 .>>. 3 .>>= 4

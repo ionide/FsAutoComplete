@@ -708,6 +708,32 @@ let tooltipTests state =
           // FSI hash directive hover — regression for issue #1225.
           // Hovering on a hash directive (e.g. #nowarn, #r, #load) should show documentation.
           verifyDescription 123u 3u [ "**Description**"; ""; ""; "Disables a compiler warning or warnings"; "" ]
+
+          // Hover on an operator that begins or ends with a dot shows its documentation,
+          // ionide/ionide-vscode-fsharp#2123.
+          verifyDescription 135u 26u [ "**Description**"; ""; ""; " Docs of the operator that ends with a dot"; "" ]
+
+          verifyDescription
+            135u
+            32u
+            [
+              "**Description**"
+              ""
+              ""
+              " Docs of the operator that begins and ends with a dot"
+              ""
+            ]
+
+          verifyDescription
+            135u
+            39u
+            [
+              "**Description**"
+              ""
+              ""
+              " Docs of the operator that begins with a dot"
+              ""
+            ]
         ]
     ]
 
