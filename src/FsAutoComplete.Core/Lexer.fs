@@ -143,12 +143,20 @@ module Lexer =
                 RightColumn = token.RightColumn
             }
 
-          acc,
-          Some
+          let mergedOperator =
             { lastToken with
                 Token = mergedToken
                 Kind = SymbolKind.Operator
             }
+
+          // The dot is already in the result, so the operator takes its place.
+          // Without this, `a .>>. b` yields a dot and no operator, only `(.>>.)` was found.
+          let acc =
+            match acc with
+            | { Kind = SymbolKind.Dot } :: rest -> rest
+            | _ -> acc
+
+          mergedOperator :: acc, Some mergedOperator
         | Some t when token.LeftColumn <= int t.RightColumn -> acc, lastToken
         | Some({ Kind = SymbolKind.ActivePattern } as lastToken) when
           token.Tag = FSharpTokenTag.BAR
